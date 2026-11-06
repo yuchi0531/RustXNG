@@ -97,6 +97,7 @@ pub mod flaticon;
 pub mod flickr;
 pub mod flickr_noapi;
 pub mod freesound;
+pub mod frima;
 pub mod frinkiac;
 pub mod fyyd;
 pub mod geizhals;
@@ -454,6 +455,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         }
         "chatnoir" => chatnoir::Chatnoir::from_config(config)?,
         "findthatmeme" => findthatmeme::FindThatMeme::from_config(config)?,
+        "frima" => frima::Frima::from_config(config)?,
         "frinkiac" => frinkiac::Frinkiac::from_config(config)?,
         "fyyd" => fyyd::Fyyd::from_config(config)?,
         "gmx" => gmx::Gmx::from_config(config)?,

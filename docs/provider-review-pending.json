@@ -1011,6 +1011,11 @@
       "module": "yodobashi",
       "base_url": "",
       "search_url": "https://www.yodobashi.com/?word={query}"
+    },
+    "frima": {
+      "module": "frima",
+      "base_url": "",
+      "search_url": "https://frima-prize.com/price-compare/search?keyword={query}"
     }
   }
 }
