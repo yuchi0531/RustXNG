@@ -608,7 +608,10 @@ fn is_retryable(error: &NetworkError) -> bool {
     }
 }
 
-/// Documented API hosts where RustXNG uses its identified User-Agent.
+/// Hosts where RustXNG uses its identified User-Agent instead of the browser
+/// rotation: documented APIs whose policy asks clients to name themselves, and
+/// the one host that refuses a browser-like client outright (frima-prize.com
+/// answers 403 "アクセス拒否" to a rotated UA but 200 to an identified one).
 const DOCUMENTED_API_SUFFIXES: &[&str] = &[
     "wikipedia.org",
     "wikidata.org",
@@ -641,6 +644,7 @@ const DOCUMENTED_API_SUFFIXES: &[&str] = &[
     "qiita.com",
     "hn.algolia.com",
     "www.ebi.ac.uk",
+    "frima-prize.com",
 ];
 
 /// Whether the URL points at a host with a published API policy.

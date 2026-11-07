@@ -2453,5 +2453,5 @@ engine = "frima"
 shortcut = "frp"
 categories = ["shopping"]
 paging = false
-timeout = 8.0
+timeout = 12.0
 disabled = true  # Disabled until endpoint/use conditions are reviewed.

@@ -28,6 +28,13 @@
 //! the gain. Items below a floor price are always dropped; `require_keyword
 //! = true` opts the title filter back in.
 //!
+//! The host insists on an identified client: a browser-rotated User-Agent gets
+//! `403 アクセス拒否`, while the instance's own UA is answered normally. The
+//! host is therefore listed in `network::DOCUMENTED_API_SUFFIXES`, so the
+//! engine keeps working when `[outgoing] identified_ua` is off and the rest of
+//! the instance rotates browser UA. A live answer took about seven seconds,
+//! hence the twelve-second timeout.
+//!
 //! The entry ships disabled; see docs/PROVIDERS.md for the review state.
 
 use std::sync::Arc;
@@ -50,7 +57,7 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
     language_support: false,
     weight: 1.0,
     // Nine shops are queried upstream on every call; four seconds is tight.
-    timeout: 8.0,
+    timeout: 12.0,
 };
 
 const BASE_URL: &str = "https://frima-prize.com/price-compare/search";
