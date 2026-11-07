@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! JMA earthquake information engine (no upstream searx equivalent).
+// engine-id: jma
+//!
+//! The Japan Meteorological Agency publishes its recent quake reports as one
+//! JSON list at `/bosai/quake/data/list.json` (newest first, a few hundred
+//! entries). Each entry carries the report type (`ttl`), the hypocenter name
+//! (`anm`), the magnitude (`mag`, a string), the maximum intensity (`maxi`)
+//! and the publication time (`rdt`, RFC 3339).
+//!
+//! There is no per-event detail feed behind this endpoint, so every result
+//! points at the quake information entry page instead of a guessed
+//! per-item URL.
+//!
+//! The feed is unfiltered — it holds every report type — so a query that names
+//! something specific (a place, a magnitude) narrows it here, while a bare
+//! 「地震」 / `quake` leaves the newest reports untouched. The list is capped
+//! at `per_page` (default 10).
+//!
+//! The entry ships disabled; see docs/PROVIDERS.md for the review state.
+
+use std::sync::Arc;
+
+use crate::engine::util::*;
+use crate::engine::{
+    Engine, EngineDefaults, EngineError, EngineItem, EngineMeta, EngineRequest, EngineResponse,
+};
+use crate::query::Query;
+use crate::settings::EngineConfig;
+
+const DEFAULTS: EngineDefaults = EngineDefaults {
+    categories: &["general", "news"],
+    shortcut: "jma",
+    paging: false,
+    time_range_support: false,
+    safesearch: false,
+    language_support: false,
+    weight: 1.0,
+    timeout: 8.0,
+};
+
+const FEED_URL: &str = "https://www.jma.go.jp/bosai/quake/data/list.json";
+const ENTRY_URL: &str = "https://www.jma.go.jp/bosai/quake/";
+
+/// Query words that describe the feed itself rather than one event. A query
+/// made only of these keeps the feed unfiltered.
+const GENERIC_TOKENS: &[&str] = &[
+    "地震",
+    "quake",
+    "震源",
+    "震度",
+    "情報",
+    "震源・震度情報",
+    "気象庁",
+    "jma",
+];
+
+/// Fold the differences that show up between a query and a feed entry: full
+/// width ASCII, whitespace and case.
+fn normalise(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '\u{FF01}'..='\u{FF5E}' => {
+                char::from_u32(character as u32 - 0xFEE0).unwrap_or(character)
+            }
+            '\u{3000}' => ' ',
+            other => other,
+        })
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Specific query tokens worth filtering on, normalised like the entries.
+fn specific_tokens(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(normalise)
+        .filter(|token| !token.is_empty() && !GENERIC_TOKENS.contains(&token.as_str()))
+        .collect()
+}
+
+/// 気象庁, the Japan Meteorological Agency, recent quake reports.
+pub struct Jma {
+    meta: EngineMeta,
+    per_page: usize,
+}
+
+impl Jma {
+    pub fn from_config(config: &EngineConfig) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            meta: EngineMeta::from_config(config, DEFAULTS),
+            per_page: config.opt_i64("per_page").unwrap_or(10).max(1) as usize,
+        }))
+    }
+}
+
+impl Engine for Jma {
+    fn meta(&self) -> &EngineMeta {
+        &self.meta
+    }
+
+    fn build_request(&self, _query: &Query, _pageno: u32) -> Result<EngineRequest, EngineError> {
+        Ok(EngineRequest::get(FEED_URL).header("Accept", "application/json"))
+    }
+
+    fn parse(
+        &self,
+        response: &EngineResponse,
+        query: &Query,
+    ) -> Result<Vec<EngineItem>, EngineError> {
+        match response.status {
+            429 => return Err(EngineError::TooManyRequests),
+            403 => return Err(EngineError::AccessDenied),
+            _ => {}
+        }
+        let json = response.json()?;
+        let Some(items) = json.as_array() else {
+            return Ok(Vec::new());
+        };
+        let tokens = specific_tokens(&query.query_text());
+        let mut results = Vec::new();
+        for item in items {
+            let title = json_str(item, "ttl");
+            let hypocenter = json_str(item, "anm");
+            let magnitude = json_str(item, "mag");
+            let max_intensity = json_str(item, "maxi");
+            let info_type = json_str(item, "ttl");
+            let event_id = json_str(item, "eid");
+
+            if !tokens.is_empty() {
+                let haystack = [
+                    title.as_str(),
+                    hypocenter.as_str(),
+                    magnitude.as_str(),
+                    max_intensity.as_str(),
+                    event_id.as_str(),
+                ]
+                .join(" ");
+                let haystack = normalise(&haystack);
+                if !tokens.iter().all(|token| haystack.contains(token)) {
+                    continue;
+                }
+            }
+
+            let title = if title.trim().is_empty() {
+                hypocenter.clone()
+            } else {
+                title
+            };
+            if title.trim().is_empty() {
+                continue;
+            }
+
+            let mut parts: Vec<String> = Vec::new();
+            if !hypocenter.trim().is_empty() {
+                parts.push(hypocenter.clone());
+            }
+            if !magnitude.trim().is_empty() {
+                parts.push(format!("マグニチュード {magnitude}"));
+            }
+            if !max_intensity.trim().is_empty() {
+                parts.push(format!("最大震度 {max_intensity}"));
+            }
+            results.push(
+                ResultBuilder::new(ENTRY_URL, title)
+                    .content(parts.join(" / "))
+                    .published_date(json_str(item, "rdt"))
+                    .metadata("magnitude", magnitude)
+                    .metadata("max_intensity", max_intensity)
+                    .metadata("hypocenter", hypocenter)
+                    .metadata("event_id", event_id)
+                    .metadata("info_type", info_type)
+                    .build(),
+            );
+            if results.len() >= self.per_page {
+                break;
+            }
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trimmed from the live feed: the first entry from the spec, one Tokyo
+    /// entry, and one entry without a report type.
+    const FIXTURE: &str = r#"[
+      {"ctt":"20261108020645","eid":"20261108020357","rdt":"2026-11-08T02:06:00+09:00","ttl":"震源・震度情報","ift":"発表","ser":"1","at":"2026-11-08T02:03:00+09:00","anm":"愛知県東部","acd":"450","cod":"+34.9+137.6-40000/","mag":"3.3","maxi":"2"},
+      {"ctt":"20261107120000","eid":"20261107115800","rdt":"2026-11-07T12:00:00+09:00","ttl":"震源・震度情報","at":"2026-11-07T11:58:00+09:00","anm":"東京都23区","mag":"2.4","maxi":"1"},
+      {"ctt":"20261106120000","eid":"20261106115800","rdt":"2026-11-06T12:00:00+09:00","ttl":"","at":"2026-11-06T11:58:00+09:00","anm":"沖縄県石垣島近傍","mag":"4.0","maxi":""}
+    ]"#;
+
+    fn engine_with(extra: &[(&str, toml::Value)]) -> Arc<Jma> {
+        let mut config = EngineConfig::new("jma", "jma", "jma", &["general", "news"]);
+        for (key, value) in extra {
+            config.extra.insert((*key).to_string(), value.clone());
+        }
+        Jma::from_config(&config).unwrap()
+    }
+
+    fn engine() -> Arc<Jma> {
+        engine_with(&[])
+    }
+
+    fn query(text: &str) -> Query {
+        Query::parse(text, &crate::engine::EngineRegistry::default(), &[])
+    }
+
+    fn parse(fixture: &str, text: &str, engine: Arc<Jma>) -> Vec<EngineItem> {
+        let response = EngineResponse::new(200, FEED_URL, fixture.as_bytes().to_vec());
+        engine.parse(&response, &query(text)).unwrap()
+    }
+
+    #[test]
+    fn builds_the_feed_request() {
+        let request = engine().build_request(&query("地震"), 1).unwrap();
+        assert_eq!(request.url, FEED_URL);
+        assert_eq!(
+            request
+                .headers
+                .get("accept")
+                .map(|value| value.to_str().unwrap()),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn parses_the_feed_items() {
+        let items = parse(FIXTURE, "地震", engine());
+        assert_eq!(items.len(), 3);
+        match &items[0] {
+            EngineItem::Result(result) => {
+                assert_eq!(result.title, "震源・震度情報");
+                assert_eq!(result.url, ENTRY_URL);
+                assert_eq!(
+                    result.content,
+                    "愛知県東部 / マグニチュード 3.3 / 最大震度 2"
+                );
+                assert_eq!(
+                    result.published_date.as_deref(),
+                    Some("2026-11-08T02:06:00+09:00")
+                );
+                assert_eq!(
+                    result.metadata.get("magnitude").map(String::as_str),
+                    Some("3.3")
+                );
+                assert_eq!(
+                    result.metadata.get("max_intensity").map(String::as_str),
+                    Some("2")
+                );
+                assert_eq!(
+                    result.metadata.get("hypocenter").map(String::as_str),
+                    Some("愛知県東部")
+                );
+                assert_eq!(
+                    result.metadata.get("event_id").map(String::as_str),
+                    Some("20261108020357")
+                );
+                assert_eq!(
+                    result.metadata.get("info_type").map(String::as_str),
+                    Some("震源・震度情報")
+                );
+            }
+            _ => panic!("expected a result"),
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_type_falls_back_to_the_hypocenter() {
+        let items = parse(FIXTURE, "地震", engine());
+        match &items[2] {
+            EngineItem::Result(result) => {
+                assert_eq!(result.title, "沖縄県石垣島近傍");
+                assert_eq!(result.content, "沖縄県石垣島近傍 / マグニチュード 4.0");
+                assert!(!result.metadata.contains_key("max_intensity"));
+            }
+            _ => panic!("expected a result"),
+        }
+    }
+
+    #[test]
+    fn a_generic_query_keeps_the_whole_feed() {
+        for text in ["地震", "quake", "地震 情報", ""] {
+            assert_eq!(parse(FIXTURE, text, engine()).len(), 3, "query: {text}");
+        }
+    }
+
+    #[test]
+    fn a_specific_query_narrows_the_feed() {
+        let items = parse(FIXTURE, "愛知県", engine());
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EngineItem::Result(result) => {
+                assert_eq!(result.title, "震源・震度情報");
+                assert_eq!(
+                    result.metadata.get("hypocenter").map(String::as_str),
+                    Some("愛知県東部")
+                );
+            }
+            _ => panic!("expected a result"),
+        }
+        assert!(parse(FIXTURE, "存在しない場所", engine()).is_empty());
+    }
+
+    #[test]
+    fn per_page_caps_the_results() {
+        let items = parse(
+            FIXTURE,
+            "地震",
+            engine_with(&[("per_page", toml::Value::Integer(2))]),
+        );
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn an_empty_feed_is_not_an_error() {
+        assert!(parse("[]", "地震", engine()).is_empty());
+    }
+
+    #[test]
+    fn rate_limiting_is_reported() {
+        let response = EngineResponse::new(429, FEED_URL, b"{}".to_vec());
+        assert!(matches!(
+            engine().parse(&response, &query("地震")),
+            Err(EngineError::TooManyRequests)
+        ));
+    }
+
+    #[test]
+    fn a_forbidden_feed_is_reported() {
+        let response = EngineResponse::new(403, FEED_URL, b"{}".to_vec());
+        assert!(matches!(
+            engine().parse(&response, &query("地震")),
+            Err(EngineError::AccessDenied)
+        ));
+    }
+
+    #[test]
+    fn a_non_json_answer_is_a_parse_error() {
+        let response = EngineResponse::new(200, FEED_URL, b"<html>nope</html>".to_vec());
+        assert!(matches!(
+            engine().parse(&response, &query("地震")),
+            Err(EngineError::Parse(_))
+        ));
+    }
+}

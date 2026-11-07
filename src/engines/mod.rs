@@ -123,6 +123,7 @@ pub mod iqiyi;
 pub mod iseek;
 pub mod jina;
 pub mod jisho;
+pub mod jma;
 pub mod json_engine;
 pub mod kagi;
 pub mod keenable;
@@ -259,6 +260,7 @@ pub mod yandex_api;
 pub mod yandex_music;
 pub mod yep;
 pub mod yodobashi;
+pub mod zipcloud;
 pub mod zlibrary;
 
 use crate::engine::EngineHandle;
@@ -495,6 +497,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "duckduckgo_weather" => duckduckgo_weather::DuckDuckGoWeather::from_config(config)?,
         "yandex_music" => yandex_music::YandexMusic::from_config(config)?,
         "zlibrary" => zlibrary::Zlibrary::from_config(config)?,
+        "zipcloud" => zipcloud::Zipcloud::from_config(config)?,
         #[cfg(feature = "db-engines")]
         "mariadb_server" => mariadb_server::MariadbServer::from_config(config)?,
         #[cfg(feature = "db-engines")]
@@ -510,6 +513,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         #[cfg(feature = "db-engines")]
         "valkey_server" => valkey_server::ValkeyServer::from_config(config)?,
         "yodobashi" => yodobashi::Yodobashi::from_config(config)?,
+        "jma" => jma::Jma::from_config(config)?,
         other => {
             return Err(format!(
                 "engine {:?} uses the unknown engine type {other:?}",

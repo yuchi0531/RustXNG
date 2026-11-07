@@ -1016,6 +1016,16 @@
       "module": "frima",
       "base_url": "",
       "search_url": "https://frima-prize.com/price-compare/search?keyword={query}"
+    },
+    "zipcloud": {
+      "module": "zipcloud",
+      "base_url": "",
+      "search_url": ""
+    },
+    "jma": {
+      "module": "jma",
+      "base_url": "",
+      "search_url": "https://www.jma.go.jp/bosai/quake/data/list.json"
     }
   }
 }
