@@ -1432,7 +1432,6 @@ disabled = true  # the site blocks automated queries (CAPTCHA / access denied / 
 [[engines]]
 name = "openalex"
 engine = "openalex"
-disabled = true # Disabled until endpoint/use conditions are reviewed.
 shortcut = "oa"
 categories = ["science", "scientific publications"]
 paging = true
