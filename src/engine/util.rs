@@ -454,6 +454,28 @@ pub fn query_string(pairs: &[(&str, String)]) -> String {
         .join("&")
 }
 
+/// Format an amount as a yen price in the shape ヨドバシ's engine takes from
+/// the live site (`span.productPrice`: a full-width `￥` plus thousands
+/// separators, `￥1,480`), so engines that assemble prices themselves match.
+/// Negative amounts keep the sign in front of the symbol (`-￥1,480`).
+pub fn yen(amount: i64) -> String {
+    let sign = if amount < 0 { "-" } else { "" };
+    let mut remaining = amount.unsigned_abs();
+    // Group the digits in threes, counting them down by remainder.
+    let mut groups: Vec<String> = Vec::new();
+    loop {
+        let group = remaining % 1000;
+        remaining /= 1000;
+        if remaining == 0 {
+            groups.push(group.to_string());
+            break;
+        }
+        groups.push(format!("{group:03}"));
+    }
+    groups.reverse();
+    format!("{sign}￥{}", groups.join(","))
+}
+
 /// Strip the HTML tags of a snippet (engines returning HTML inside JSON).
 pub fn strip_tags(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
@@ -889,5 +911,16 @@ mod tests {
         assert_eq!(online_dictionary_direction("xx-yy hello"), None);
         assert_eq!(online_dictionary_direction("hello world"), None);
         assert_eq!(online_dictionary_direction("en-de"), None);
+    }
+
+    #[test]
+    fn yen_matches_the_shape_yodobashi_receives() {
+        assert_eq!(yen(999), "￥999");
+        assert_eq!(yen(1480), "￥1,480");
+        assert_eq!(yen(257000), "￥257,000");
+        assert_eq!(yen(1234567), "￥1,234,567");
+        assert_eq!(yen(0), "￥0");
+        assert_eq!(yen(-1480), "-￥1,480");
+        assert_eq!(yen(i64::MIN), "-￥9,223,372,036,854,775,808");
     }
 }

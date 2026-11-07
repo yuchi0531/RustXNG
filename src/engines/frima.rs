@@ -261,7 +261,7 @@ impl Engine for Frima {
             // Cheapest first, like the site's own result list.
             candidates.sort_by_key(|candidate| candidate.price);
             for candidate in candidates.into_iter().take(self.per_shop) {
-                let mut content = vec![format!("￥{}", candidate.price)];
+                let mut content = vec![yen(candidate.price)];
                 if !candidate.store.is_empty() {
                     content.push(candidate.store.clone());
                 }
@@ -270,7 +270,7 @@ impl Engine for Frima {
                 }
                 let mut builder = ResultBuilder::new(candidate.url, candidate.title)
                     .content(content.join(" | "))
-                    .metadata("price", candidate.price.to_string())
+                    .metadata("price", yen(candidate.price))
                     .metadata("shop", candidate.store)
                     .metadata("platform", (*shop).to_string())
                     .metadata("condition", candidate.condition)
@@ -391,7 +391,7 @@ mod tests {
                 assert_eq!(result.title, "ワイヤレスマウス M185CG グレー");
                 assert_eq!(
                     result.metadata.get("price").map(String::as_str),
-                    Some("999")
+                    Some("￥999")
                 );
                 assert_eq!(
                     result.metadata.get("shop").map(String::as_str),
@@ -406,6 +406,8 @@ mod tests {
                     Some("4943765056676")
                 );
                 assert!(result.content.contains("新品"));
+                // The price reads the way the yodobashi engine shows it.
+                assert!(result.content.contains("￥999"));
                 assert_eq!(result.content, "￥999 | Amazon.co.jp | 新品");
                 assert_eq!(
                     result.thumbnail.as_deref(),
@@ -427,7 +429,7 @@ mod tests {
                 );
                 assert_eq!(
                     result.metadata.get("price").map(String::as_str),
-                    Some("3370")
+                    Some("￥3,370")
                 );
             }
             _ => panic!("expected a result"),
