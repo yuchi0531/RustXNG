@@ -454,6 +454,63 @@ pub fn query_string(pairs: &[(&str, String)]) -> String {
         .join("&")
 }
 
+/// Affiliate parameters providers append to outbound links (`tag`/`linkCode` on
+/// Amazon, `rafcid` on 楽天). Stripped when normalising item URLs so the same
+/// product from different engines collapses to one canonical URL.
+pub const AFFILIATE_PARAMS: &[&str] = &["tag", "linkCode", "rafcid"];
+
+/// Parse an absolute http(s) URL, or nothing.
+fn parse_http_url(raw: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// Drop the provider's affiliate parameters from a parsed URL.
+fn strip_affiliates(mut parsed: url::Url) -> String {
+    if parsed.query().is_none() {
+        return parsed.to_string();
+    }
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| !AFFILIATE_PARAMS.contains(&key.as_ref()))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut pairs = parsed.query_pairs_mut();
+        for (key, value) in kept {
+            pairs.append_pair(&key, &value);
+        }
+    }
+    parsed.to_string()
+}
+
+/// Resolve an item URL to the page a user should land on: reject non-http(s)
+/// schemes, unwrap the one-level paid-click relay 価格.com wraps product pages
+/// in (`u=` holding the destination), then strip the affiliate parameters. A
+/// relay whose `u=` value is not an absolute http(s) URL cannot be unwound,
+/// so it is passed through unchanged. Shared by frima and the single-shop
+/// engines (rakuten, yahoo_shopping) so their URLs dedup together.
+pub fn normalise_url(raw: &str) -> String {
+    let Some(parsed) = parse_http_url(raw) else {
+        return String::new();
+    };
+    if let Some(destination) = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "u")
+        .map(|(_, value)| value.into_owned())
+        .as_deref()
+        .and_then(parse_http_url)
+    {
+        return strip_affiliates(destination);
+    }
+    strip_affiliates(parsed)
+}
+
 /// Format an amount as a yen price in the shape ヨドバシ's engine takes from
 /// the live site (`span.productPrice`: a full-width `￥` plus thousands
 /// separators, `￥1,480`), so engines that assemble prices themselves match.

@@ -75,61 +75,10 @@ const SHOPS: &[&str] = &[
     "paypayfrima",
 ];
 
-/// Affiliate parameters the provider appends to outbound links. `th` and
-/// `psc` pin the exact variant on Amazon and are therefore kept.
-const AFFILIATE_PARAMS: &[&str] = &["tag", "linkCode", "rafcid"];
-
-/// Parse an absolute http(s) URL, or nothing.
-fn parse_http_url(raw: &str) -> Option<url::Url> {
-    let parsed = url::Url::parse(raw.trim()).ok()?;
-    if matches!(parsed.scheme(), "http" | "https") {
-        Some(parsed)
-    } else {
-        None
-    }
-}
-
-/// Drop the provider's affiliate parameters from a parsed URL.
-fn strip_affiliates(mut parsed: url::Url) -> String {
-    if parsed.query().is_none() {
-        return parsed.to_string();
-    }
-    let kept: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(key, _)| !AFFILIATE_PARAMS.contains(&key.as_ref()))
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    parsed.set_query(None);
-    if !kept.is_empty() {
-        let mut pairs = parsed.query_pairs_mut();
-        for (key, value) in kept {
-            pairs.append_pair(&key, &value);
-        }
-    }
-    parsed.to_string()
-}
-
-/// Resolve an item URL to the page a user should land on: reject non-http(s)
-/// schemes, unwrap the one-level paid-click relay 価格.com wraps product
-/// pages in (`u=` holding the destination), then strip the affiliate
-/// parameters. A relay whose `u=` value is not an absolute http(s) URL cannot
-/// be unwound, so it is passed through unchanged.
-fn normalise_url(raw: &str) -> String {
-    let Some(parsed) = parse_http_url(raw) else {
-        return String::new();
-    };
-    if let Some(destination) = parsed
-        .query_pairs()
-        .find(|(key, _)| key == "u")
-        .map(|(_, value)| value.into_owned())
-        .as_deref()
-        .and_then(parse_http_url)
-    {
-        return strip_affiliates(destination);
-    }
-    strip_affiliates(parsed)
-}
-
+/// Web page URL normalisation (affiliate-parameter stripping, paid-click relay
+/// unwrapping) lives in `crate::engine::util::normalise_url`, shared with the
+/// single-shop engines so all three produce the same dedup keys.
+///
 /// A candidate before the per-shop cut.
 struct Candidate {
     price: i64,

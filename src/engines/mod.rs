@@ -192,6 +192,7 @@ pub mod r1337x;
 pub mod r360search;
 pub mod r360search_videos;
 pub mod radio_browser;
+pub mod rakuten;
 pub mod recoll;
 pub mod repology;
 pub mod resulthunter;
@@ -255,6 +256,7 @@ pub mod yacy;
 pub mod yahoo;
 pub mod yahoo_japan;
 pub mod yahoo_news;
+pub mod yahoo_shopping;
 pub mod yandex;
 pub mod yandex_api;
 pub mod yandex_music;
@@ -513,6 +515,8 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         #[cfg(feature = "db-engines")]
         "valkey_server" => valkey_server::ValkeyServer::from_config(config)?,
         "yodobashi" => yodobashi::Yodobashi::from_config(config)?,
+        "rakuten" => rakuten::Rakuten::from_config(config)?,
+        "yahoo_shopping" => yahoo_shopping::YahooShopping::from_config(config)?,
         "jma" => jma::Jma::from_config(config)?,
         other => {
             return Err(format!(

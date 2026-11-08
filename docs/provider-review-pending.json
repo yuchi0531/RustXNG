@@ -1026,6 +1026,16 @@
       "module": "jma",
       "base_url": "",
       "search_url": "https://www.jma.go.jp/bosai/quake/data/list.json"
+    },
+    "rakuten": {
+      "module": "rakuten",
+      "base_url": "",
+      "search_url": "https://search.rakuten.co.jp/search/mall/{query}/?p=1"
+    },
+    "yahoo_shopping": {
+      "module": "yahoo_shopping",
+      "base_url": "",
+      "search_url": "https://shopping.yahoo.co.jp/search/{query}/0/"
     }
   }
 }

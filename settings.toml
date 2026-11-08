@@ -2442,6 +2442,32 @@ categories = ["shopping"]
 paging = true
 disabled = true  # Disabled until endpoint/use conditions are reviewed.
 
+# 楽天市場 (Rakuten Ichiba) product search. The engine scrapes the HTML
+# search page (45 item cards per page, ?p=1 for page 1); the item URLs match
+# the ones the frima cross-marketplace feed returns, so results dedup with
+# frima's at the aggregation layer. See docs/PROVIDERS.md.
+[[engines]]
+name = "rakuten"
+engine = "rakuten"
+shortcut = "rkt"
+categories = ["shopping"]
+paging = true
+timeout = 8.0
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
+# Yahoo!ショッピング (Yahoo! Shopping) product search. The engine scrapes the
+# HTML search page (paging is 0-based in the path, /0/ is page 1); the store
+# product URLs match the ones the frima cross-marketplace feed returns, so
+# results dedup with frima's at the aggregation layer. See docs/PROVIDERS.md.
+[[engines]]
+name = "yahoo_shopping"
+engine = "yahoo_shopping"
+shortcut = "yshp"
+categories = ["shopping"]
+paging = true
+timeout = 8.0
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
 # 気象庁 (JMA) recent quake reports: one JSON list at
 # /bosai/quake/data/list.json (newest first); every result links to the quake
 # information entry page. The forecast/warning feeds need an area-code table
