@@ -97,6 +97,7 @@ pub mod flaticon;
 pub mod flickr;
 pub mod flickr_noapi;
 pub mod freesound;
+pub mod frima;
 pub mod frinkiac;
 pub mod fyyd;
 pub mod geizhals;
@@ -122,6 +123,7 @@ pub mod iqiyi;
 pub mod iseek;
 pub mod jina;
 pub mod jisho;
+pub mod jma;
 pub mod json_engine;
 pub mod kagi;
 pub mod keenable;
@@ -190,6 +192,7 @@ pub mod r1337x;
 pub mod r360search;
 pub mod r360search_videos;
 pub mod radio_browser;
+pub mod rakuten;
 pub mod recoll;
 pub mod repology;
 pub mod resulthunter;
@@ -253,10 +256,13 @@ pub mod yacy;
 pub mod yahoo;
 pub mod yahoo_japan;
 pub mod yahoo_news;
+pub mod yahoo_shopping;
 pub mod yandex;
 pub mod yandex_api;
 pub mod yandex_music;
 pub mod yep;
+pub mod yodobashi;
+pub mod zipcloud;
 pub mod zlibrary;
 
 use crate::engine::EngineHandle;
@@ -453,6 +459,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         }
         "chatnoir" => chatnoir::Chatnoir::from_config(config)?,
         "findthatmeme" => findthatmeme::FindThatMeme::from_config(config)?,
+        "frima" => frima::Frima::from_config(config)?,
         "frinkiac" => frinkiac::Frinkiac::from_config(config)?,
         "fyyd" => fyyd::Fyyd::from_config(config)?,
         "gmx" => gmx::Gmx::from_config(config)?,
@@ -492,6 +499,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "duckduckgo_weather" => duckduckgo_weather::DuckDuckGoWeather::from_config(config)?,
         "yandex_music" => yandex_music::YandexMusic::from_config(config)?,
         "zlibrary" => zlibrary::Zlibrary::from_config(config)?,
+        "zipcloud" => zipcloud::Zipcloud::from_config(config)?,
         #[cfg(feature = "db-engines")]
         "mariadb_server" => mariadb_server::MariadbServer::from_config(config)?,
         #[cfg(feature = "db-engines")]
@@ -506,6 +514,10 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "sqlite" => sqlite::Sqlite::from_config(config)?,
         #[cfg(feature = "db-engines")]
         "valkey_server" => valkey_server::ValkeyServer::from_config(config)?,
+        "yodobashi" => yodobashi::Yodobashi::from_config(config)?,
+        "rakuten" => rakuten::Rakuten::from_config(config)?,
+        "yahoo_shopping" => yahoo_shopping::YahooShopping::from_config(config)?,
+        "jma" => jma::Jma::from_config(config)?,
         other => {
             return Err(format!(
                 "engine {:?} uses the unknown engine type {other:?}",

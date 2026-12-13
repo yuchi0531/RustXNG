@@ -2513,6 +2513,80 @@ categories = ["general", "web"]
 mkt = "ja-JP"
 disabled = true
 
+# ヨドバシ.com (yodobashi.com) product search. The engine scrapes the HTML
+# search page (48 tiles per page, /p2/ for page 2); HTML automation for this
+# host has no recorded permission, see docs/PROVIDERS.md.
+[[engines]]
+name = "yodobashi"
+engine = "yodobashi"
+shortcut = "yod"
+categories = ["shopping"]
+paging = true
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
+# 楽天市場 (Rakuten Ichiba) product search. The engine scrapes the HTML
+# search page (45 item cards per page, ?p=1 for page 1); the item URLs match
+# the ones the frima cross-marketplace feed returns, so results dedup with
+# frima's at the aggregation layer. See docs/PROVIDERS.md.
+[[engines]]
+name = "rakuten"
+engine = "rakuten"
+shortcut = "rkt"
+categories = ["shopping"]
+paging = true
+timeout = 8.0
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
+# Yahoo!ショッピング (Yahoo! Shopping) product search. The engine scrapes the
+# HTML search page (paging is 0-based in the path, /0/ is page 1); the store
+# product URLs match the ones the frima cross-marketplace feed returns, so
+# results dedup with frima's at the aggregation layer. See docs/PROVIDERS.md.
+[[engines]]
+name = "yahoo_shopping"
+engine = "yahoo_shopping"
+shortcut = "yshp"
+categories = ["shopping"]
+paging = true
+timeout = 8.0
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
+# 気象庁 (JMA) recent quake reports: one JSON list at
+# /bosai/quake/data/list.json (newest first); every result links to the quake
+# information entry page. The forecast/warning feeds need an area-code table
+# the forecast page does not serve in one fetch, so only quakes are returned.
+# See docs/PROVIDERS.md.
+[[engines]]
+name = "jma"
+engine = "jma"
+shortcut = "jma"
+categories = ["general", "news"]
+paging = false
+timeout = 8.0
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
+# フリプラ (frima-prize.com): nine marketplaces in one request — Amazon, 楽天,
+# Yahoo!ショッピング, 価格.com, メルカリ, ヤフオク, ラクマ, ジモティー,
+# Yahoo!フリマ. The engine calls the same endpoint the site's own front end
+# calls and removes the operator's affiliate parameters from the outbound
+# links; it is not a documented API. See docs/PROVIDERS.md.
+[[engines]]
+name = "frima"
+engine = "frima"
+shortcut = "frp"
+categories = ["shopping"]
+paging = false
+timeout = 12.0
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
+# zipcloud (zipcloud.ibsnet.co.jp): postal code to address lookup. The engine
+# answers only 7-digit postal code queries; see docs/PROVIDERS.md.
+[[engines]]
+name = "zipcloud"
+engine = "zipcloud"
+shortcut = "zip"
+categories = ["general"]
+disabled = true  # Disabled until endpoint/use conditions are reviewed.
+
 # Model Context Protocol。
 # http = true で HTTP リスナーに /mcp を公開する（既定 false）。
 # リモートのエージェントへ read_page と同じ取得能力を渡すため、既定では閉じる。

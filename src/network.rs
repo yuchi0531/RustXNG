@@ -779,7 +779,7 @@ impl Network {
         let mut headers = self.default_headers();
         // Hosts that publish an API policy ask clients to name themselves, so
         // they never see the browser-like rotation.
-        if is_documented_api_host(&request.url) {
+        if is_identified_ua_host(&request.url) {
             if let Ok(value) = HeaderValue::from_str(&self.api_agent) {
                 headers.insert(reqwest::header::USER_AGENT, value);
             }
@@ -962,7 +962,10 @@ fn is_retryable(error: &NetworkError) -> bool {
     }
 }
 
-/// Documented API hosts where RustXNG uses its identified User-Agent.
+/// Hosts with a published API policy that ask clients to name themselves; they
+/// are sent the instance's identified User-Agent instead of the browser
+/// rotation. Hosts that refuse a browser-like client without publishing a
+/// policy live in [`IDENTIFIED_UA_ONLY_SUFFIXES`].
 const DOCUMENTED_API_SUFFIXES: &[&str] = &[
     "wikipedia.org",
     "wikidata.org",
@@ -997,8 +1000,16 @@ const DOCUMENTED_API_SUFFIXES: &[&str] = &[
     "www.ebi.ac.uk",
 ];
 
-/// Whether the URL points at a host with a published API policy.
-pub fn is_documented_api_host(url: &str) -> bool {
+/// Hosts that have no published API policy but still reject a browser-rotated
+/// User-Agent: frima-prize.com (フリプラ) answers 403 "アクセス拒否" to a
+/// rotated browser UA and 200 to an identified one, so the engine keeps working
+/// there even when `[outgoing] identified_ua` is off.
+const IDENTIFIED_UA_ONLY_SUFFIXES: &[&str] = &["frima-prize.com"];
+
+/// Whether the URL points at a host that is sent the identified User-Agent
+/// instead of the browser rotation, either because it publishes an API policy
+/// or because it refuses browser-like clients.
+pub fn is_identified_ua_host(url: &str) -> bool {
     let Some(host) = reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_lowercase))
@@ -1007,6 +1018,7 @@ pub fn is_documented_api_host(url: &str) -> bool {
     };
     DOCUMENTED_API_SUFFIXES
         .iter()
+        .chain(IDENTIFIED_UA_ONLY_SUFFIXES)
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
 }
 
@@ -2076,20 +2088,30 @@ mod tests {
 
     #[test]
     fn documented_api_hosts_are_recognised_exactly() {
-        assert!(is_documented_api_host(
+        assert!(is_identified_ua_host(
             "https://en.wikipedia.org/w/api.php?x=1"
         ));
-        assert!(is_documented_api_host("https://crates.io/api/v1/crates"));
-        assert!(is_documented_api_host(
+        assert!(is_identified_ua_host("https://crates.io/api/v1/crates"));
+        assert!(is_identified_ua_host(
             "https://api.github.com/search/repositories"
         ));
-        assert!(is_documented_api_host(
+        assert!(is_identified_ua_host(
             "https://api2.marginalia-search.com/search"
         ));
-        assert!(is_documented_api_host("https://qiita.com/api/v2/items"));
-        assert!(!is_documented_api_host("https://github.com/search"));
-        assert!(!is_documented_api_host("https://evilcrates.io/"));
-        assert!(!is_documented_api_host("https://www.bing.com/search"));
+        assert!(is_identified_ua_host("https://qiita.com/api/v2/items"));
+        assert!(!is_identified_ua_host("https://github.com/search"));
+        assert!(!is_identified_ua_host("https://evilcrates.io/"));
+        assert!(!is_identified_ua_host("https://www.bing.com/search"));
+    }
+
+    #[test]
+    fn ua_only_hosts_stay_out_of_the_documented_list() {
+        // frima refuses a rotated browser UA but publishes no API policy, so it
+        // is listed separately and never counted as a documented API host.
+        assert!(!DOCUMENTED_API_SUFFIXES.contains(&"frima-prize.com"));
+        assert!(is_identified_ua_host(
+            "https://frima-prize.com/price-compare/search?keyword=x"
+        ));
     }
 
     #[test]

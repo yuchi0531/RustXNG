@@ -454,6 +454,105 @@ pub fn query_string(pairs: &[(&str, String)]) -> String {
         .join("&")
 }
 
+/// Affiliate parameters providers append to outbound links (`tag`/`linkCode` on
+/// Amazon, `rafcid` on 楽天). Stripped when normalising item URLs so the same
+/// product from different engines collapses to one canonical URL.
+pub const AFFILIATE_PARAMS: &[&str] = &["tag", "linkCode", "rafcid"];
+
+/// Parse an absolute http(s) URL, or nothing.
+fn parse_http_url(raw: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+/// Drop the provider's affiliate parameters from a parsed URL.
+fn strip_affiliates(mut parsed: url::Url) -> String {
+    if parsed.query().is_none() {
+        return parsed.to_string();
+    }
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| !AFFILIATE_PARAMS.contains(&key.as_ref()))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    parsed.set_query(None);
+    if !kept.is_empty() {
+        let mut pairs = parsed.query_pairs_mut();
+        for (key, value) in kept {
+            pairs.append_pair(&key, &value);
+        }
+    }
+    parsed.to_string()
+}
+
+/// Hosts whose `/ksearch/` paid-click relay (`u=` holding the destination)
+/// `normalise_url` unwraps. Only 価格.com links are unwrapped: a `u=` parameter
+/// on any other shop's URL is the shop's own and must be kept.
+const RELAY_HOST_SUFFIXES: &[&str] = &["kakaku.com"];
+
+/// Whether the parsed URL is a 価格.com paid-click relay.
+fn is_relay_url(parsed: &url::Url) -> bool {
+    let Some(host) = parsed.host_str().map(str::to_lowercase) else {
+        return false;
+    };
+    RELAY_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+        && parsed.path().starts_with("/ksearch/")
+}
+
+/// Resolve an item URL to the page a user should land on: reject non-http(s)
+/// schemes, unwrap the one-level paid-click relay 価格.com wraps product pages
+/// in (`/ksearch/jump/paid/?u=<destination>`), then strip the affiliate
+/// parameters. Only kakaku.com relays are unwrapped; a `u=` parameter on a
+/// shop URL (rakuten, yahoo_shopping, …) is its own and stays. A relay whose
+/// `u=` value is not an absolute http(s) URL cannot be unwound, so it is
+/// passed through unchanged. Shared by frima and the single-shop engines so
+/// their URLs dedup together.
+pub fn normalise_url(raw: &str) -> String {
+    let Some(parsed) = parse_http_url(raw) else {
+        return String::new();
+    };
+    if is_relay_url(&parsed) {
+        if let Some(destination) = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "u")
+            .map(|(_, value)| value.into_owned())
+            .as_deref()
+            .and_then(parse_http_url)
+        {
+            return strip_affiliates(destination);
+        }
+    }
+    strip_affiliates(parsed)
+}
+
+/// Format an amount as a yen price in the shape ヨドバシ's engine takes from
+/// the live site (`span.productPrice`: a full-width `￥` plus thousands
+/// separators, `￥1,480`), so engines that assemble prices themselves match.
+/// Negative amounts keep the sign in front of the symbol (`-￥1,480`).
+pub fn yen(amount: i64) -> String {
+    let sign = if amount < 0 { "-" } else { "" };
+    let mut remaining = amount.unsigned_abs();
+    // Group the digits in threes, counting them down by remainder.
+    let mut groups: Vec<String> = Vec::new();
+    loop {
+        let group = remaining % 1000;
+        remaining /= 1000;
+        if remaining == 0 {
+            groups.push(group.to_string());
+            break;
+        }
+        groups.push(format!("{group:03}"));
+    }
+    groups.reverse();
+    format!("{sign}￥{}", groups.join(","))
+}
+
 /// Strip the HTML tags of a snippet (engines returning HTML inside JSON).
 pub fn strip_tags(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
@@ -889,5 +988,66 @@ mod tests {
         assert_eq!(online_dictionary_direction("xx-yy hello"), None);
         assert_eq!(online_dictionary_direction("hello world"), None);
         assert_eq!(online_dictionary_direction("en-de"), None);
+    }
+
+    #[test]
+    fn normalise_url_unwraps_the_kakaku_relay() {
+        assert_eq!(
+            normalise_url(
+                "https://kakaku.com/ksearch/jump/paid/?u=https%3a%2f%2fwww.esupply.co.jp%2fItemPage%2fEZ4-MA050BK&h=18db&p=1"
+            ),
+            "https://www.esupply.co.jp/ItemPage/EZ4-MA050BK"
+        );
+        // The relayed destination carries its own affiliate parameters, which
+        // are stripped as well.
+        assert_eq!(
+            normalise_url(
+                "https://kakaku.com/ksearch/jump/paid/?u=https%3a%2f%2fitem.rakuten.co.jp%2fexample%2f1%2f%3frafcid%3dwsc"
+            ),
+            "https://item.rakuten.co.jp/example/1/"
+        );
+    }
+
+    #[test]
+    fn normalise_url_keeps_a_shop_own_u_parameter() {
+        // `u=` on a shop URL is the shop's own parameter: only the affiliates go.
+        assert_eq!(
+            normalise_url("https://item.rakuten.co.jp/example/mouse-1/?u=v1&rafcid=wsc"),
+            "https://item.rakuten.co.jp/example/mouse-1/?u=v1"
+        );
+        assert_eq!(
+            normalise_url("https://store.shopping.yahoo.co.jp/logicool/mouse.html?u=2"),
+            "https://store.shopping.yahoo.co.jp/logicool/mouse.html?u=2"
+        );
+        // A non-kakaku spoofer is not a relay either.
+        assert_eq!(
+            normalise_url("https://example.com/ksearch/jump/paid/?u=https%3a%2f%2fevil.example%2f"),
+            "https://example.com/ksearch/jump/paid/?u=https%3A%2F%2Fevil.example%2F"
+        );
+    }
+
+    #[test]
+    fn normalise_url_strips_affiliate_parameters() {
+        assert_eq!(
+            normalise_url(
+                "https://www.amazon.co.jp/dp/B0956X785M?tag=fima2021-22&linkCode=osi&th=1"
+            ),
+            "https://www.amazon.co.jp/dp/B0956X785M?th=1"
+        );
+        assert_eq!(
+            normalise_url("https://example.com/page?tag=x"),
+            "https://example.com/page"
+        );
+    }
+
+    #[test]
+    fn yen_matches_the_shape_yodobashi_receives() {
+        assert_eq!(yen(999), "￥999");
+        assert_eq!(yen(1480), "￥1,480");
+        assert_eq!(yen(257000), "￥257,000");
+        assert_eq!(yen(1234567), "￥1,234,567");
+        assert_eq!(yen(0), "￥0");
+        assert_eq!(yen(-1480), "-￥1,480");
+        assert_eq!(yen(i64::MIN), "-￥9,223,372,036,854,775,808");
     }
 }
