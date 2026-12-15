@@ -20,6 +20,33 @@
       "status": "restricted_html",
       "decision": "disabled_by_default_pending_permission"
     },
+    "tabelog": {
+      "review_date": "2026-12-15",
+      "standard_allowed": false,
+      "request_url": "https://tabelog.com/rstLst/",
+      "access_method": "HTML",
+      "terms_url": "https://tabelog.com/help/rules/",
+      "status": "restricted_html",
+      "decision": "disabled_by_default_pending_permission"
+    },
+    "jalan": {
+      "review_date": "2026-12-15",
+      "standard_allowed": false,
+      "request_url": "https://www.jalan.net/uw/uwp2011/uww2011init.do",
+      "access_method": "HTML",
+      "terms_url": "https://cdn.p.recruit.co.jp/terms/cmn-t-1001/index.html",
+      "status": "restricted_html",
+      "decision": "disabled_by_default_pending_permission"
+    },
+    "retty": {
+      "review_date": "2026-12-15",
+      "standard_allowed": false,
+      "request_url": "https://retty.me/restaurant-search/search-result/",
+      "access_method": "HTML",
+      "terms_url": "https://retty.me/announce/tos/",
+      "status": "restricted_html",
+      "decision": "disabled_by_default_pending_permission"
+    },
     "mojeek": {
       "review_date": "2026-11-03",
       "standard_allowed": false,

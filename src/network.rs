@@ -126,8 +126,10 @@ fn proxy_destination(url: &reqwest::Url) -> Result<axum::http::Uri, NetworkError
 ///
 /// An engine answer is parsed whole, so an unbounded body is operator-visible
 /// memory: one hostile or compromised upstream could inflate the process by
-/// the size of its reply. 8 MiB is far above any real search answer.
-const ENGINE_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// the size of its reply. 16 MiB covers large Nuxt SSR search pages (retty
+/// answers with 8–12.4 MiB for common Japanese keywords) while staying far
+/// above typical search answers.
+const ENGINE_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Whether two URLs are the same origin (scheme, host, effective port).
 fn is_same_origin(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {

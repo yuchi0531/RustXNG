@@ -73,6 +73,9 @@ Open-Meteoの無料経路は非商用限定、Mwmblの返却データはCC BY-NC
 | --- | --- | --- | --- |
 | Yahoo! JAPAN | `search.yahoo.co.jp/search` のHTML解析 | [公式ヘルプ](https://support.yahoo-net.jp/PccSearch/s/article/H000015794)は、インデックス作成目的のクロール等の例外を除き、スクレイピング等の機械的な情報収集・利用を禁止 | 許諾未確認のため既定無効 |
 | Yahoo!リアルタイム検索 | `search.yahoo.co.jp/realtime/search` のHTML解析（埋め込み `__NEXT_DATA__`） | [LY利用規約](https://www.lycorp.co.jp/ja/company/terms/)は、事前の許可のない自動的な情報収集・利用を制限（Yahoo! JAPAN と同じ扱い） | 許諾未確認のため既定無効 |
+| 食べログ | `tabelog.com/rstLst/` のHTML解析 | [利用規約](https://tabelog.com/help/rules/)と自動取得の可否は未確認（robots/ToSの確認待ち） | 許諾未確認のため既定無効 |
+| じゃらん | `www.jalan.net/uw/uwp2011/uww2011init.do` のHTML解析（Windows-31J） | [利用規約](https://cdn.p.recruit.co.jp/terms/cmn-t-1001/index.html)と自動取得の可否は未確認（robots/ToSの確認待ち） | 許諾未確認のため既定無効 |
+| Retty | `retty.me/restaurant-search/search-result/` のHTML解析（Nuxt SSR） | [利用規約](https://retty.me/announce/tos/)と自動取得の可否は未確認（robots/ToSの確認待ち） | 許諾未確認のため既定無効 |
 | Mojeek | `www.mojeek.com/search` のHTML解析 | [Terms §3(5)](https://www.mojeek.com/about/terms.html)は認可API利用者を除く自動アクセスと、事前同意のないスクレイピングを禁止 | 許諾未確認のため既定無効 |
 | Bing | `www.bing.com/search` のHTML解析 | [Microsoftサービス規約「BingおよびMSN」](https://www.microsoft.com/ja-jp/servicesagreement)には利用・再配布・独自製品での利用の制約がある | 2026-11-05に既定無効へ変更 |
 
@@ -145,8 +148,8 @@ Hacker News（Algolia）と Europe PMC も、自動利用についての規定�
 
 ## 全設定エントリの台帳
 
-[機械可読CSV](providers.csv)は同梱設定の全280エントリ（設定上有効35、無効245）を列挙します。[一次資料の確認記録](provider-policy.json)から、
-接続方式・規約URL・確認日・判断を載せます。**280件中154件は `unreviewed` のまま**で、すべて既定無効です。その他の無効な検索元には制限・登録条件などの確認記録があります。有効35件の条件付き確認と、無効な検索元の調査記録は区別します。
+[機械可読CSV](providers.csv)は同梱設定の全283エントリ（設定上有効35、無効248）を列挙します。[一次資料の確認記録](provider-policy.json)から、
+接続方式・規約URL・確認日・判断を載せます。**283件中154件は `unreviewed` のまま**で、すべて既定無効です。その他の無効な検索元には制限・登録条件などの確認記録があります。有効35件の条件付き確認と、無効な検索元の調査記録は区別します。
 現在の`clean`は事前に構築したローカル索引だけを検索するため、以前の公開API許可リストは使用しません。クロール済みコンテンツやWikipediaダンプの再利用条件は引き続き適用されます。外部APIが公開されていることと、RustXNGでの自動取得・保存・再配布の許可は別です。無効な検索元を含めた全件の監査が済んだわけではありません。
 
 `enabled_in_config` は `Settings::enabled_engines` と同じ設定上の条件です。初期化成功・認証の充足・

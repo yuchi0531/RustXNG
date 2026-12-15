@@ -2599,6 +2599,42 @@ shortcut = "zip"
 categories = ["general"]
 disabled = true  # Disabled until endpoint/use conditions are reviewed.
 
+# じゃらん (jalan.net) accommodation search. The keyword is sent as
+# Windows-31J/cp932 bytes and the HTML response is decoded as Windows-31J.
+# Automated access/terms are unreviewed (robots/ToS caveat). See docs/PROVIDERS.md.
+[[engines]]
+name = "jalan"
+engine = "jalan"
+shortcut = "jln"
+categories = ["general"]
+paging = true
+timeout = 10.0
+disabled = true  # HTML automation and terms are unreviewed; enable only after review.
+
+# Retty (retty.me) restaurant search. Nuxt SSR pages are 8-12.4 MiB, hence the
+# 15 s timeout and the 16 MiB engine body limit in network.rs.
+# Automated access/terms are unreviewed (robots/ToS caveat). See docs/PROVIDERS.md.
+[[engines]]
+name = "retty"
+engine = "retty"
+shortcut = "rty"
+categories = ["general"]
+paging = true
+timeout = 15.0
+disabled = true  # HTML automation and terms are unreviewed; enable only after review.
+
+# 食べログ (tabelog.com) restaurant search. Server-rendered cards with 20 items
+# per page; automated access/terms are unreviewed (robots/ToS caveat).
+# See docs/PROVIDERS.md.
+[[engines]]
+name = "tabelog"
+engine = "tabelog"
+shortcut = "tbl"
+categories = ["general"]
+paging = true
+timeout = 10.0
+disabled = true  # HTML automation and terms are unreviewed; enable only after review.
+
 # Model Context Protocol。
 # http = true で HTTP リスナーに /mcp を公開する（既定 false）。
 # リモートのエージェントへ read_page と同じ取得能力を渡すため、既定では閉じる。

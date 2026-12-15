@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! 食べログ (Tabelog) restaurant search engine (no upstream searx equivalent).
+// engine-id: tabelog
+//!
+//! The search result page is server-rendered HTML with 20 restaurant cards per
+//! page in `div.list-rst`. Paging is 1-based through `?page=N`; the keyword is
+//! passed as `sk=`. Each card links to the restaurant page, carries a rating,
+//! review count, save count, area/genre and lunch/dinner budget ranges, and
+//! lazy-loads its thumbnail through `data-original` / `data-lazy`.
+//!
+//! Automated access and the terms of use have not been reviewed for this
+//! adapter. The shipped settings entry is disabled (see docs/PROVIDERS.md).
+
+use std::sync::Arc;
+
+use crate::engine::util::*;
+use crate::engine::{
+    Engine, EngineDefaults, EngineError, EngineItem, EngineMeta, EngineRequest, EngineResponse,
+};
+use crate::query::Query;
+use crate::settings::EngineConfig;
+
+const DEFAULTS: EngineDefaults = EngineDefaults {
+    categories: &["general"],
+    shortcut: "tbl",
+    paging: true,
+    time_range_support: false,
+    safesearch: false,
+    language_support: false,
+    weight: 1.0,
+    timeout: 10.0,
+};
+
+const BASE_URL: &str = "https://tabelog.com";
+const RESULTS_SELECTOR: &str = "div.list-rst";
+
+/// 食べログ (Tabelog), a Japanese restaurant search site.
+pub struct Tabelog {
+    meta: EngineMeta,
+}
+
+impl Tabelog {
+    pub fn from_config(config: &EngineConfig) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            meta: EngineMeta::from_config(config, DEFAULTS),
+        }))
+    }
+}
+
+fn resolve_url(raw: &str) -> String {
+    absolute_url(raw, &format!("{BASE_URL}/")).unwrap_or_default()
+}
+
+/// The lunch/dinner budget ranges shown in the card's info list.
+fn budget_of(element: scraper::ElementRef<'_>) -> String {
+    let mut parts = Vec::new();
+    for item in children(element, "ul.list-rst__info li.c-rating-v3") {
+        let Some(label) = attr_of(item, "i", "aria-label") else {
+            continue;
+        };
+        let Some(value) = text_of(item, "span.c-rating-v3__val") else {
+            continue;
+        };
+        match label.as_str() {
+            "夜の予算" => parts.push(format!("夜 {value}")),
+            "昼の予算" => parts.push(format!("昼 {value}")),
+            _ => {}
+        }
+    }
+    parts.join(" / ")
+}
+
+impl Engine for Tabelog {
+    fn meta(&self) -> &EngineMeta {
+        &self.meta
+    }
+
+    fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
+        let page = pageno.max(1);
+        let pairs: Vec<(&str, String)> = vec![
+            ("vs", "1".to_string()),
+            ("sa", String::new()),
+            ("sk", query.query_text()),
+            ("page", page.to_string()),
+        ];
+        Ok(
+            EngineRequest::get(format!("{BASE_URL}/rstLst/?{}", query_string(&pairs)))
+                .header("Accept", "text/html,application/xhtml+xml")
+                .header("Accept-Language", "ja-JP,ja;q=0.9"),
+        )
+    }
+
+    fn parse(
+        &self,
+        response: &EngineResponse,
+        _query: &Query,
+    ) -> Result<Vec<EngineItem>, EngineError> {
+        match response.status {
+            429 => return Err(EngineError::TooManyRequests),
+            403 => return Err(EngineError::AccessDenied),
+            _ => {}
+        }
+        if let Some(content_type) = response.header("content-type") {
+            if !content_type.to_lowercase().contains("text/html") {
+                return Err(EngineError::Parse(format!(
+                    "tabelog: non-HTML response ({content_type})"
+                )));
+            }
+        }
+        let body = response.text();
+        let html = parse_html(&body);
+        let mut results = Vec::new();
+        for element in select_elements(&html, RESULTS_SELECTOR)? {
+            let title = text_of(element, "h3.list-rst__rst-name a.list-rst__rst-name-target")
+                .or_else(|| text_of(element, "h3.list-rst__rst-name"))
+                .unwrap_or_default();
+            if title.is_empty() {
+                continue;
+            }
+            let url = attr_of(
+                element,
+                "h3.list-rst__rst-name a.list-rst__rst-name-target",
+                "href",
+            )
+            .or_else(|| attr(element, "data-detail-url"))
+            .map(|raw| resolve_url(&raw))
+            .unwrap_or_default();
+            if url.is_empty() {
+                continue;
+            }
+            let rating = text_of(element, "p.list-rst__rating-total span.c-rating__val")
+                .or_else(|| text_of(element, "span.list-rst__rating-val"))
+                .unwrap_or_default();
+            let reviews = text_of(element, "em.list-rst__rvw-count-num").unwrap_or_default();
+            let save_count = text_of(element, "span.list-rst__save-count-num").unwrap_or_default();
+            let area_genre = text_of(element, "div.list-rst__area-genre").unwrap_or_default();
+            let budget = budget_of(element);
+            let snippet = text_of(element, "p.list-rst__pr-title")
+                .or_else(|| text_of(element, "span.list-rst__author-rvw-txt"))
+                .unwrap_or_default();
+
+            let mut parts = Vec::new();
+            if !area_genre.is_empty() {
+                parts.push(area_genre.clone());
+            }
+            if !rating.is_empty() {
+                parts.push(format!("評価 {rating}"));
+            }
+            if !reviews.is_empty() {
+                parts.push(format!("口コミ {reviews}"));
+            }
+            if !budget.is_empty() {
+                parts.push(budget.clone());
+            }
+            if !snippet.is_empty() {
+                parts.push(snippet);
+            }
+            let mut builder = ResultBuilder::new(url, title)
+                .content(parts.join(" | "))
+                .metadata("rating", rating)
+                .metadata("reviews", reviews)
+                .metadata("save_count", save_count)
+                .metadata("area_genre", area_genre)
+                .metadata("budget", budget);
+            if let Some(raw) = attr_of(element, "div.list-rst__photo-item--cover", "data-original")
+                .or_else(|| attr_of(element, "img.js-thumbnail-img", "data-lazy"))
+            {
+                let thumbnail = resolve_url(&raw);
+                if !thumbnail.is_empty() {
+                    builder = builder.thumbnail(thumbnail);
+                }
+            }
+            results.push(builder.build());
+        }
+        Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = r#"
+    <html><body>
+    <div class="list-rst" data-rst-id="13012345" data-detail-url="https://tabelog.com/tokyo/A1301/A130101/13012345/">
+      <div class="list-rst__photo-item--cover" data-original="https://tblg.k-img.com/restaurant/images/Rvw/1.jpg"></div>
+      <h3 class="list-rst__rst-name"><a class="list-rst__rst-name-target" href="https://tabelog.com/tokyo/A1301/A130101/13012345/">ラーメン 二郎 新宿</a></h3>
+      <p class="list-rst__rating-total"><span class="c-rating__val">3.52</span></p>
+      <em class="list-rst__rvw-count-num">123</em>
+      <span class="list-rst__save-count-num">456</span>
+      <div class="list-rst__area-genre">新宿 | ラーメン</div>
+      <ul class="list-rst__info">
+        <li class="c-rating-v3"><i aria-label="夜の予算"></i><span class="c-rating-v3__val">￥1,000～￥1,999</span></li>
+        <li class="c-rating-v3"><i aria-label="昼の予算"></i><span class="c-rating-v3__val">￥1,000～￥1,999</span></li>
+      </ul>
+      <p class="list-rst__pr-title">濃厚豚骨</p>
+    </div>
+    <div class="list-rst">
+      <h3 class="list-rst__rst-name"><a class="list-rst__rst-name-target" href="">名前なし</a></h3>
+    </div>
+    <div class="list-rst">
+      <h3 class="list-rst__rst-name"><a class="list-rst__rst-name-target">URLなし</a></h3>
+    </div>
+    </body></html>"#;
+
+    fn engine() -> Arc<Tabelog> {
+        Tabelog::from_config(&EngineConfig::new(
+            "tabelog",
+            "tabelog",
+            "tbl",
+            &["general"],
+        ))
+        .unwrap()
+    }
+
+    fn query(text: &str) -> Query {
+        Query::parse(text, &crate::engine::EngineRegistry::default(), &[])
+    }
+
+    fn parse(fixture: &str) -> Vec<EngineItem> {
+        let response = EngineResponse::new(200, BASE_URL, fixture.as_bytes().to_vec());
+        engine().parse(&response, &query("ラーメン")).unwrap()
+    }
+
+    #[test]
+    fn builds_the_search_request_with_paging() {
+        let engine = engine();
+        let request = engine.build_request(&query("ラーメン 新宿"), 1).unwrap();
+        assert_eq!(
+            request.url,
+            "https://tabelog.com/rstLst/?vs=1&sa=&sk=%E3%83%A9%E3%83%BC%E3%83%A1%E3%83%B3%20%E6%96%B0%E5%AE%BF&page=1"
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("accept")
+                .map(|value| value.to_str().unwrap()),
+            Some("text/html,application/xhtml+xml")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("accept-language")
+                .map(|value| value.to_str().unwrap()),
+            Some("ja-JP,ja;q=0.9")
+        );
+        let request = engine.build_request(&query("ラーメン"), 2).unwrap();
+        assert!(request.url.ends_with("&page=2"));
+    }
+
+    #[test]
+    fn parses_cards_metadata_and_thumbnail() {
+        let items = parse(FIXTURE);
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EngineItem::Result(result) => {
+                assert_eq!(
+                    result.url,
+                    "https://tabelog.com/tokyo/A1301/A130101/13012345/"
+                );
+                assert_eq!(result.title, "ラーメン 二郎 新宿");
+                assert_eq!(
+                    result.content,
+                    "新宿 | ラーメン | 評価 3.52 | 口コミ 123 | 夜 ￥1,000～￥1,999 / 昼 ￥1,000～￥1,999 | 濃厚豚骨"
+                );
+                assert_eq!(
+                    result.metadata.get("rating").map(String::as_str),
+                    Some("3.52")
+                );
+                assert_eq!(
+                    result.metadata.get("reviews").map(String::as_str),
+                    Some("123")
+                );
+                assert_eq!(
+                    result.metadata.get("save_count").map(String::as_str),
+                    Some("456")
+                );
+                assert_eq!(
+                    result.metadata.get("area_genre").map(String::as_str),
+                    Some("新宿 | ラーメン")
+                );
+                assert_eq!(
+                    result.metadata.get("budget").map(String::as_str),
+                    Some("夜 ￥1,000～￥1,999 / 昼 ￥1,000～￥1,999")
+                );
+                assert_eq!(
+                    result.thumbnail.as_deref(),
+                    Some("https://tblg.k-img.com/restaurant/images/Rvw/1.jpg")
+                );
+            }
+            _ => panic!("expected a result"),
+        }
+    }
+
+    #[test]
+    fn falls_back_to_lazy_image_and_detail_url() {
+        let fixture = r#"
+        <div class="list-rst" data-detail-url="/tokyo/A1301/A130101/1/">
+          <img class="js-thumbnail-img" data-lazy="https://tblg.k-img.com/restaurant/images/Rvw/2.jpg">
+          <h3 class="list-rst__rst-name">店名</h3>
+        </div>"#;
+        let items = parse(fixture);
+        match &items[0] {
+            EngineItem::Result(result) => {
+                assert_eq!(result.url, "https://tabelog.com/tokyo/A1301/A130101/1/");
+                assert_eq!(result.title, "店名");
+                assert_eq!(
+                    result.thumbnail.as_deref(),
+                    Some("https://tblg.k-img.com/restaurant/images/Rvw/2.jpg")
+                );
+            }
+            _ => panic!("expected a result"),
+        }
+    }
+
+    #[test]
+    fn rate_limiting_is_reported() {
+        let response = EngineResponse::new(429, BASE_URL, b"<html>429</html>".to_vec());
+        assert!(matches!(
+            engine().parse(&response, &query("ラーメン")),
+            Err(EngineError::TooManyRequests)
+        ));
+    }
+
+    #[test]
+    fn access_denied_is_reported() {
+        let response = EngineResponse::new(403, BASE_URL, b"<html>403</html>".to_vec());
+        assert!(matches!(
+            engine().parse(&response, &query("ラーメン")),
+            Err(EngineError::AccessDenied)
+        ));
+    }
+}

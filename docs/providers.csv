@@ -279,3 +279,6 @@ yahoo_shopping,yahoo_shopping,true,false,false,src/engines/yahoo_shopping.rs,,ht
 jma,jma,true,false,false,src/engines/jma.rs,,https://www.jma.go.jp/bosai/quake/ | https://www.jma.go.jp/bosai/quake/data/list.json,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
 frima,frima,true,false,false,src/engines/frima.rs,,https://frima-prize.com/price-compare/search-shop,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
 zipcloud,zipcloud,true,false,false,src/engines/zipcloud.rs,,https://www.post.japanpost.jp/cgi-zip/zipcode.php?{} | https://zipcloud.ibsnet.co.jp/api/search,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
+jalan,jalan,true,false,false,src/engines/jalan.rs,,https://www.jalan.net | https://www.jalan.net/yad,https://www.jalan.net/uw/uwp2011/uww2011init.do,HTML,https://cdn.p.recruit.co.jp/terms/cmn-t-1001/index.html,restricted_html,2026-12-15,disabled_by_default_pending_permission,false,
+retty,retty,true,false,false,src/engines/retty.rs,,https://retty.me,https://retty.me/restaurant-search/search-result/,HTML,https://retty.me/announce/tos/,restricted_html,2026-12-15,disabled_by_default_pending_permission,false,
+tabelog,tabelog,true,false,false,src/engines/tabelog.rs,,https://tabelog.com,https://tabelog.com/rstLst/,HTML,https://tabelog.com/help/rules/,restricted_html,2026-12-15,disabled_by_default_pending_permission,false,

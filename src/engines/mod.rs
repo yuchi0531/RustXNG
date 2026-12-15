@@ -121,6 +121,7 @@ pub mod ina;
 pub mod ipernity;
 pub mod iqiyi;
 pub mod iseek;
+pub mod jalan;
 pub mod jina;
 pub mod jisho;
 pub mod jma;
@@ -196,6 +197,7 @@ pub mod rakuten;
 pub mod recoll;
 pub mod repology;
 pub mod resulthunter;
+pub mod retty;
 pub mod reuters;
 pub mod rottentomatoes;
 pub mod rumble;
@@ -226,6 +228,7 @@ pub mod steam;
 pub mod stocksnap;
 pub mod swisscows;
 pub mod swisscows_news;
+pub mod tabelog;
 pub mod tagesschau;
 pub mod tiger;
 pub mod tineye;
@@ -520,6 +523,9 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "rakuten" => rakuten::Rakuten::from_config(config)?,
         "yahoo_shopping" => yahoo_shopping::YahooShopping::from_config(config)?,
         "jma" => jma::Jma::from_config(config)?,
+        "tabelog" => tabelog::Tabelog::from_config(config)?,
+        "jalan" => jalan::Jalan::from_config(config)?,
+        "retty" => retty::Retty::from_config(config)?,
         other => {
             return Err(format!(
                 "engine {:?} uses the unknown engine type {other:?}",
