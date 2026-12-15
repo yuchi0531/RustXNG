@@ -1455,6 +1455,18 @@ disabled = true
 shortcut = "yjp"
 categories = ["general", "web"]
 
+# Yahoo!リアルタイム検索 (recent X/Twitter posts). Yahoo/LY terms prohibit
+# automated collection/reuse without permission; same posture as yahoo japan.
+# See docs/PROVIDERS.md.
+[[engines]]
+name = "yahoo_realtime"
+engine = "yahoo_realtime"
+disabled = true
+shortcut = "yrt"
+categories = ["general"]
+paging = false
+timeout = 6.0
+
 [[engines]]
 name = "yandex"
 engine = "yandex"

@@ -11,6 +11,15 @@
       "status": "restricted_html",
       "decision": "disabled_by_default_pending_permission"
     },
+    "yahoo_realtime": {
+      "review_date": "2026-12-15",
+      "standard_allowed": false,
+      "request_url": "https://search.yahoo.co.jp/realtime/search",
+      "access_method": "HTML",
+      "terms_url": "https://www.lycorp.co.jp/ja/company/terms/",
+      "status": "restricted_html",
+      "decision": "disabled_by_default_pending_permission"
+    },
     "mojeek": {
       "review_date": "2026-11-03",
       "standard_allowed": false,

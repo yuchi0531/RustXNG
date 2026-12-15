@@ -256,6 +256,7 @@ pub mod yacy;
 pub mod yahoo;
 pub mod yahoo_japan;
 pub mod yahoo_news;
+pub mod yahoo_realtime;
 pub mod yahoo_shopping;
 pub mod yandex;
 pub mod yandex_api;
@@ -367,6 +368,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "seznam" => seznam::Seznam::from_config(config)?,
         "yahoo" => yahoo::Yahoo::from_config(config)?,
         "yahoo_japan" => yahoo_japan::YahooJapan::from_config(config)?,
+        "yahoo_realtime" => yahoo_realtime::YahooRealtime::from_config(config)?,
         "yandex" => yandex::Yandex::from_config(config)?,
         "ebay" => ebay::Ebay::from_config(config)?,
         "europepmc" => europepmc::EuropePmc::from_config(config)?,
