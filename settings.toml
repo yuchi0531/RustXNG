@@ -254,9 +254,10 @@ shortcut = "ddg"
 categories = ["general", "web"]
 disabled = true  # the site blocks automated queries (CAPTCHA / access denied / 429 on the first request, 2026-11-04)
 
-# Google CSE public widget endpoint (token from cse.js, no API key). Uses the
-# public blackle.com cx by default; endpoint/third-party cx/terms are unreviewed.
-# See docs/PROVIDERS.md.
+# Google CSE public widget endpoint (token from cse.js, no API key). Rotates
+# round-robin over 5 public whole-web cx values by default and falls back to the
+# rest on failure; `cx` may be a string or array to override. Endpoint/third-party
+# cx/terms are unreviewed. See docs/PROVIDERS.md.
 [[engines]]
 name = "google_cse"
 engine = "google_cse"

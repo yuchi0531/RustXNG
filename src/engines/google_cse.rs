@@ -10,11 +10,14 @@
 //! engine (like `pubmed`): it owns its reqwest client and caches the token in
 //! memory for about an hour.
 //!
-//! The default `cx` is SearXNG's public blackle.com engine id and can be
-//! overridden with the `cx` option. The endpoint, third-party `cx`, and terms
-//! of use are unreviewed; the shipped settings entry is disabled (see
-//! docs/PROVIDERS.md).
+//! By default it rotates round-robin over a list of public whole-web `cx`
+//! values and falls back to the remaining ones when one fails. The `cx` option
+//! may be a single string or an array of strings to replace the defaults.
+//! The endpoint, third-party `cx`, and terms of use are unreviewed; the shipped
+//! settings entry is disabled (see docs/PROVIDERS.md).
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +39,13 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
     timeout: 8.0,
 };
 
-const DEFAULT_CX: &str = "partner-pub-8993703457585266:4862972284";
+const DEFAULT_CXS: &[&str] = &[
+    "partner-pub-8993703457585266:4862972284",
+    "d4e68b99b876541f0",
+    "partner-pub-5956360965567042:8627692578",
+    "partner-pub-5956360965567042:9380749580",
+    "partner-pub-7364574998956639:7193898547",
+];
 const TOKEN_URL: &str = "https://www.google.com/cse/cse.js";
 const SEARCH_URL: &str = "https://cse.google.com/cse/element/v1";
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
@@ -54,50 +63,114 @@ struct CachedToken {
 /// Google Custom Search Engine widget search.
 pub struct GoogleCse {
     meta: EngineMeta,
-    cx: String,
-    token: Mutex<Option<CachedToken>>,
+    cxs: Vec<String>,
+    tokens: Mutex<HashMap<String, CachedToken>>,
+    next_cx: AtomicUsize,
 }
 
 impl GoogleCse {
     pub fn from_config(config: &EngineConfig) -> Result<Arc<Self>, String> {
-        let cx = config.opt_str("cx").unwrap_or(DEFAULT_CX).to_string();
+        let cxs = config_cxs(config);
         Ok(Arc::new(Self {
             meta: EngineMeta::from_config(config, DEFAULTS),
-            cx,
-            token: Mutex::new(None),
+            cxs,
+            tokens: Mutex::new(HashMap::new()),
+            next_cx: AtomicUsize::new(0),
         }))
     }
 
-    fn cached_token(&self) -> Option<CachedToken> {
-        let guard = self.token.lock().ok()?;
+    fn next_cx_index(&self) -> usize {
+        self.next_cx.fetch_add(1, Ordering::Relaxed) % self.cxs.len()
+    }
+
+    fn cached_token(&self, cx: &str) -> Option<CachedToken> {
+        let guard = self.tokens.lock().ok()?;
         guard
-            .as_ref()
+            .get(cx)
             .filter(|token| token.expires_at > Instant::now())
             .cloned()
     }
 
-    fn store_token(&self, token: CachedToken) {
-        if let Ok(mut guard) = self.token.lock() {
-            *guard = Some(token);
+    fn store_token(&self, cx: &str, token: CachedToken) {
+        if let Ok(mut guard) = self.tokens.lock() {
+            guard.insert(cx.to_string(), token);
         }
     }
+}
 
-    /// The JSONP search URL for one page.
-    fn search_url(&self, query: &Query, pageno: u32, token: &CachedToken) -> String {
-        let page = pageno.max(1);
-        let mut url = format!(
-            "{SEARCH_URL}?rsz=filtered_cse&num={PAGE_SIZE}&hl=ja&cselibv={}&cx={}&q={}&safe=off&cse_tok={}&callback=_&rurl=&searchtype=&gl=JP&exp={}",
-            token.cselib_version,
-            self.cx,
-            encode(&query.query_text()),
-            token.token,
-            token.exp.join(","),
-        );
-        if page > 1 {
-            url.push_str(&format!("&start={}", PAGE_SIZE * (page - 1)));
-        }
-        url
+/// Resolve the configured `cx` values: a string is one id, an array is a list,
+/// and an absent (or empty) value uses the built-in defaults.
+fn config_cxs(config: &EngineConfig) -> Vec<String> {
+    if let Some(cx) = config.opt_str("cx").filter(|cx| !cx.is_empty()) {
+        return vec![cx.to_string()];
     }
+    let list: Vec<String> = config
+        .opt_str_list("cx")
+        .into_iter()
+        .filter(|cx| !cx.is_empty())
+        .collect();
+    if !list.is_empty() {
+        return list;
+    }
+    DEFAULT_CXS.iter().map(|cx| cx.to_string()).collect()
+}
+
+/// The `cx` values to try, starting at `start` and wrapping around.
+fn rotate_order(cxs: &[String], start: usize) -> Vec<&str> {
+    (0..cxs.len())
+        .map(|offset| cxs[(start + offset) % cxs.len()].as_str())
+        .collect()
+}
+
+/// Run `attempt` over each `cx` in rotation order, stopping at the first
+/// success and returning the most meaningful error if all fail.
+fn try_cxs<T>(
+    cxs: &[String],
+    start: usize,
+    mut attempt: impl FnMut(&str) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    let mut errors = Vec::new();
+    for cx in rotate_order(cxs, start) {
+        match attempt(cx) {
+            Ok(value) => return Ok(value),
+            Err(error) => errors.push(error),
+        }
+    }
+    Err(final_error(errors))
+}
+
+fn final_error(errors: Vec<EngineError>) -> EngineError {
+    if errors.is_empty() {
+        return EngineError::Message("google_cse: no cx configured".into());
+    }
+    if errors
+        .iter()
+        .all(|error| matches!(error, EngineError::TooManyRequests))
+    {
+        return EngineError::TooManyRequests;
+    }
+    errors
+        .into_iter()
+        .rev()
+        .find(|error| !matches!(error, EngineError::TooManyRequests))
+        .unwrap_or(EngineError::TooManyRequests)
+}
+
+/// The JSONP search URL for one page.
+fn search_url(cx: &str, query: &Query, pageno: u32, token: &CachedToken) -> String {
+    let page = pageno.max(1);
+    let mut url = format!(
+        "{SEARCH_URL}?rsz=filtered_cse&num={PAGE_SIZE}&hl=ja&cselibv={}&cx={}&q={}&safe=off&cse_tok={}&callback=_&rurl=&searchtype=&gl=JP&exp={}",
+        token.cselib_version,
+        cx,
+        encode(&query.query_text()),
+        token.token,
+        token.exp.join(","),
+    );
+    if page > 1 {
+        url.push_str(&format!("&start={}", PAGE_SIZE * (page - 1)));
+    }
+    url
 }
 
 fn status_error(stage: &str, status: reqwest::StatusCode) -> EngineError {
@@ -300,20 +373,23 @@ impl Engine for GoogleCse {
             .user_agent(BROWSER_UA)
             .build()
             .map_err(|error| EngineError::Message(format!("google_cse: client: {error}")))?;
-        let token = match self.cached_token() {
-            Some(token) => token,
-            None => {
-                let js = runtime.block_on(fetch_token_js(&client, &self.cx))?;
-                let token = parse_token_js(&js).ok_or_else(|| {
-                    EngineError::Message("google_cse: could not parse cse.js token".into())
-                })?;
-                self.store_token(token.clone());
-                token
-            }
-        };
-        let url = self.search_url(query, pageno, &token);
-        let body = runtime.block_on(fetch_search(&client, &url))?;
-        parse_results(&body)
+        let start = self.next_cx_index();
+        try_cxs(&self.cxs, start, |cx| {
+            let token = match self.cached_token(cx) {
+                Some(token) => token,
+                None => {
+                    let js = runtime.block_on(fetch_token_js(&client, cx))?;
+                    let token = parse_token_js(&js).ok_or_else(|| {
+                        EngineError::Message("google_cse: could not parse cse.js token".into())
+                    })?;
+                    self.store_token(cx, token.clone());
+                    token
+                }
+            };
+            let url = search_url(cx, query, pageno, &token);
+            let body = runtime.block_on(fetch_search(&client, &url))?;
+            parse_results(&body)
+        })
     }
 }
 
@@ -428,41 +504,116 @@ mod tests {
     }
 
     #[test]
-    fn builds_the_search_url_with_paging_and_cx_override() {
-        let engine = engine();
+    fn builds_the_search_url_with_paging() {
         let query = query("ラーメン");
         let token = token();
-        let page1 = engine.search_url(&query, 1, &token);
+        let page1 = search_url("partner-pub-8993703457585266:4862972284", &query, 1, &token);
         assert_eq!(
             page1,
             "https://cse.google.com/cse/element/v1?rsz=filtered_cse&num=20&hl=ja&cselibv=1.0&cx=partner-pub-8993703457585266:4862972284&q=%E3%83%A9%E3%83%BC%E3%83%A1%E3%83%B3&safe=off&cse_tok=tok123&callback=_&rurl=&searchtype=&gl=JP&exp=cc,apo"
         );
-        let page2 = engine.search_url(&query, 2, &token);
+        let page2 = search_url("custom-cx:123", &query, 2, &token);
+        assert!(page2.contains("&cx=custom-cx:123&"));
         assert!(page2.ends_with("&start=20"));
-        let page3 = engine.search_url(&query, 3, &token);
+        let page3 = search_url("custom-cx:123", &query, 3, &token);
         assert!(page3.ends_with("&start=40"));
+    }
 
-        let custom = engine_with_cx("custom-cx:123");
-        let url = custom.search_url(&query, 1, &token);
-        assert!(url.contains("&cx=custom-cx:123&"));
+    #[test]
+    fn reads_the_cx_list_from_config() {
+        let default = engine();
+        let expected: Vec<String> = DEFAULT_CXS.iter().map(|cx| cx.to_string()).collect();
+        assert_eq!(default.cxs, expected);
+        assert_eq!(default.cxs.len(), 5);
+
+        let single = engine_with_cx("custom-cx:123");
+        assert_eq!(single.cxs, vec!["custom-cx:123".to_string()]);
+
+        let mut config = EngineConfig::new("google_cse", "google_cse", "g", &["general", "web"]);
+        config.extra.insert(
+            "cx".into(),
+            toml::Value::Array(vec![
+                toml::Value::String("cx-one".into()),
+                toml::Value::String("cx-two".into()),
+            ]),
+        );
+        let list = GoogleCse::from_config(&config).unwrap();
+        assert_eq!(list.cxs, vec!["cx-one".to_string(), "cx-two".to_string()]);
+    }
+
+    #[test]
+    fn round_robin_rotates_the_starting_cx() {
+        let mut config = EngineConfig::new("google_cse", "google_cse", "g", &["general", "web"]);
+        config.extra.insert(
+            "cx".into(),
+            toml::Value::Array(vec![
+                toml::Value::String("a".into()),
+                toml::Value::String("b".into()),
+                toml::Value::String("c".into()),
+            ]),
+        );
+        let engine = GoogleCse::from_config(&config).unwrap();
+        let starts: Vec<usize> = (0..5).map(|_| engine.next_cx_index()).collect();
+        assert_eq!(starts, vec![0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn falls_back_through_the_remaining_cxs() {
+        let cxs: Vec<String> = ["a", "b", "c"].iter().map(|cx| cx.to_string()).collect();
+        let mut tried = Vec::new();
+        let result: Result<(), EngineError> = try_cxs(&cxs, 1, |cx| {
+            tried.push(cx.to_string());
+            if cx == "c" {
+                Ok(())
+            } else {
+                Err(EngineError::TooManyRequests)
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(tried, vec!["b", "c"]);
+
+        let mut tried = Vec::new();
+        let all_limited: Result<(), EngineError> = try_cxs(&cxs, 0, |cx| {
+            tried.push(cx.to_string());
+            Err(EngineError::TooManyRequests)
+        });
+        assert_eq!(tried, vec!["a", "b", "c"]);
+        assert!(matches!(all_limited, Err(EngineError::TooManyRequests)));
+
+        let mixed: Result<(), EngineError> = try_cxs(&cxs, 0, |cx| {
+            if cx == "b" {
+                Err(EngineError::AccessDenied)
+            } else {
+                Err(EngineError::TooManyRequests)
+            }
+        });
+        match mixed {
+            Err(EngineError::AccessDenied) => {}
+            other => panic!("expected access denied, got {other:?}"),
+        }
     }
 
     #[test]
     fn expired_tokens_are_not_reused() {
         let engine = engine();
-        assert!(engine.cached_token().is_none());
-        engine.store_token(token());
-        assert!(engine.cached_token().is_some());
+        let cx = engine.cxs[0].clone();
+        assert!(engine.cached_token(&cx).is_none());
+        engine.store_token(&cx, token());
+        assert!(engine.cached_token(&cx).is_some());
+        assert!(engine.cached_token("other-cx").is_none());
         {
-            let mut guard = engine.token.lock().unwrap();
-            *guard = Some(CachedToken {
-                token: "old".into(),
-                cselib_version: "1.0".into(),
-                exp: vec![],
-                expires_at: Instant::now() - Duration::from_secs(1),
-            });
+            let mut guard = engine.tokens.lock().unwrap();
+            guard.insert(
+                cx.clone(),
+                CachedToken {
+                    token: "old".into(),
+                    cselib_version: "1.0".into(),
+                    exp: vec![],
+                    expires_at: Instant::now() - Duration::from_secs(1),
+                },
+            );
         }
-        assert!(engine.cached_token().is_none());
+        assert!(engine.cached_token(&cx).is_none());
     }
 
     #[test]
