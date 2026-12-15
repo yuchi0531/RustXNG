@@ -2564,8 +2564,8 @@ paging = false
 timeout = 8.0
 disabled = true  # Disabled until endpoint/use conditions are reviewed.
 
-# フリプラ (frima-prize.com): nine marketplaces in one request — Amazon, 楽天,
-# Yahoo!ショッピング, 価格.com, メルカリ, ヤフオク, ラクマ, ジモティー,
+# フリプラ (frima-prize.com): nine marketplaces, one request per shop — Amazon,
+# 楽天, Yahoo!ショッピング, 価格.com, メルカリ, ヤフオク, ラクマ, ジモティー,
 # Yahoo!フリマ. The engine calls the same endpoint the site's own front end
 # calls and removes the operator's affiliate parameters from the outbound
 # links; it is not a documented API. See docs/PROVIDERS.md.

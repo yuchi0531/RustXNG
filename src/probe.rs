@@ -284,9 +284,75 @@ async fn probe_once(
             Some("not applicable to this query".into()),
         );
     }
-    let request = match engine.build_request(query, 1) {
-        Ok(request) => request,
+    let requests = match engine.build_requests(query, 1) {
+        Ok(requests) => requests,
         Err(error) => return outcome_from_error(&error.to_string()),
+    };
+    if requests.len() > 1 {
+        let end = Instant::now() + deadline;
+        let fetches = requests.into_iter().map(|request| {
+            let network = &searcher.network;
+            let proxy = engine.proxy();
+            async move {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(NetworkError::Timeout);
+                }
+                network.fetch(request, remaining, None, proxy).await
+            }
+        });
+        let outcomes = futures::future::join_all(fetches).await;
+        let mut responses = Vec::new();
+        let mut first_error = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(response) => responses.push(response),
+                Err(error) if first_error.is_none() => first_error = Some(error),
+                Err(_) => {}
+            }
+        }
+        if responses.is_empty() {
+            return match first_error {
+                Some(error) => {
+                    let (status, body) = match &error {
+                        NetworkError::Status { status, body, .. } => (Some(*status), body.as_str()),
+                        _ => (None, ""),
+                    };
+                    let text = short_error(&error.to_string());
+                    let status = classify(status, body, Some(&text), 0);
+                    (status, 0, Some(text))
+                }
+                None => (
+                    ProbeStatus::Broken,
+                    0,
+                    Some("engine returned no requests".into()),
+                ),
+            };
+        }
+        let reference = &responses[0];
+        let body = body_snippet(&reference.body);
+        return match engine.parse_responses(&responses, query) {
+            Ok(items) => {
+                let results = items
+                    .iter()
+                    .filter(|item| matches!(item, EngineItem::Result(_)))
+                    .count();
+                let status = classify(Some(reference.status), &body, None, results);
+                (status, results, None)
+            }
+            Err(error) => {
+                let text = short_error(&error.to_string());
+                let status = classify(Some(reference.status), &body, Some(&text), 0);
+                (status, 0, Some(text))
+            }
+        };
+    }
+    let Some(request) = requests.into_iter().next() else {
+        return (
+            ProbeStatus::Broken,
+            0,
+            Some("engine returned no requests".into()),
+        );
     };
     match searcher
         .network

@@ -276,5 +276,5 @@ yodobashi,yodobashi,true,false,false,src/engines/yodobashi.rs,,https://www.yodob
 rakuten,rakuten,true,false,false,src/engines/rakuten.rs,,https://search.rakuten.co.jp,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
 yahoo_shopping,yahoo_shopping,true,false,false,src/engines/yahoo_shopping.rs,,https://shopping.yahoo.co.jp | https://store.shopping.yahoo.co.jp/,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
 jma,jma,true,false,false,src/engines/jma.rs,,https://www.jma.go.jp/bosai/quake/ | https://www.jma.go.jp/bosai/quake/data/list.json,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
-frima,frima,true,false,false,src/engines/frima.rs,,https://frima-prize.com/price-compare/search,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
+frima,frima,true,false,false,src/engines/frima.rs,,https://frima-prize.com/price-compare/search-shop,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,
 zipcloud,zipcloud,true,false,false,src/engines/zipcloud.rs,,https://www.post.japanpost.jp/cgi-zip/zipcode.php?search_type=zipcode&zip={zipcode} | https://zipcloud.ibsnet.co.jp/api/search,,unreviewed,,unreviewed,,provider_review_needed,unreviewed,

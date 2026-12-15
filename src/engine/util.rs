@@ -455,9 +455,10 @@ pub fn query_string(pairs: &[(&str, String)]) -> String {
 }
 
 /// Affiliate parameters providers append to outbound links (`tag`/`linkCode` on
-/// Amazon, `rafcid` on 楽天). Stripped when normalising item URLs so the same
-/// product from different engines collapses to one canonical URL.
-pub const AFFILIATE_PARAMS: &[&str] = &["tag", "linkCode", "rafcid"];
+/// Amazon, `rafcid` on 楽天, `sc_i` on Yahoo!ショッピング). Stripped when
+/// normalising item URLs so the same product from different engines collapses
+/// to one canonical URL.
+pub const AFFILIATE_PARAMS: &[&str] = &["tag", "linkCode", "rafcid", "sc_i"];
 
 /// Parse an absolute http(s) URL, or nothing.
 fn parse_http_url(raw: &str) -> Option<url::Url> {
@@ -1037,6 +1038,14 @@ mod tests {
         assert_eq!(
             normalise_url("https://example.com/page?tag=x"),
             "https://example.com/page"
+        );
+        // Yahoo!ショッピング's per-link tracking id differs between the card
+        // image and title links and is absent from frima's yahoo_shop URLs.
+        assert_eq!(
+            normalise_url(
+                "https://store.shopping.yahoo.co.jp/logicool/m185cga.html?sc_i=1-2-img&u=keep"
+            ),
+            "https://store.shopping.yahoo.co.jp/logicool/m185cga.html?u=keep"
         );
     }
 

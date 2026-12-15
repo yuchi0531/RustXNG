@@ -1015,7 +1015,7 @@
     "frima": {
       "module": "frima",
       "base_url": "",
-      "search_url": "https://frima-prize.com/price-compare/search?keyword={query}"
+      "search_url": "https://frima-prize.com/price-compare/search-shop?keyword={query}&search_index=All&shop={shop}"
     },
     "zipcloud": {
       "module": "zipcloud",

@@ -430,6 +430,34 @@ pub trait Engine: Send + Sync {
         response: &EngineResponse,
         query: &Query,
     ) -> Result<Vec<EngineItem>, EngineError>;
+    /// Build every HTTP request needed for one page of results.
+    ///
+    /// Engines that fetch one request per surface (for example one per shop)
+    /// override this; the default wraps [`Engine::build_request`] so single
+    /// request engines need no changes.
+    fn build_requests(
+        &self,
+        query: &Query,
+        pageno: u32,
+    ) -> Result<Vec<EngineRequest>, EngineError> {
+        Ok(vec![self.build_request(query, pageno)?])
+    }
+    /// Parse the responses of [`Engine::build_requests`] into results.
+    ///
+    /// The default accepts the usual single response (and an empty slice).
+    fn parse_responses(
+        &self,
+        responses: &[EngineResponse],
+        query: &Query,
+    ) -> Result<Vec<EngineItem>, EngineError> {
+        match responses {
+            [response] => self.parse(response, query),
+            [] => Ok(Vec::new()),
+            _ => Err(EngineError::Parse(
+                "engine returned multiple responses but does not parse them".into(),
+            )),
+        }
+    }
 
     /// Whether this engine can answer the query at all.
     ///

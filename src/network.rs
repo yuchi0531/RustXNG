@@ -2110,7 +2110,7 @@ mod tests {
         // is listed separately and never counted as a documented API host.
         assert!(!DOCUMENTED_API_SUFFIXES.contains(&"frima-prize.com"));
         assert!(is_identified_ua_host(
-            "https://frima-prize.com/price-compare/search?keyword=x"
+            "https://frima-prize.com/price-compare/search-shop?keyword=x&search_index=All&shop=amazon"
         ));
     }
 

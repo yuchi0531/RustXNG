@@ -1251,21 +1251,69 @@ impl Searcher {
                 Err(_) => Err(FailureKind::Timeout),
             };
         }
-        let engine_request = engine
-            .build_request(&request.query, request.pageno)
+        let engine_requests = engine
+            .build_requests(&request.query, request.pageno)
             .map_err(|error| FailureKind::from(&error))?;
-        let response = self
-            .network
-            .fetch(engine_request, timeout, Some(&self.cache), engine.proxy())
-            .await
-            .map_err(|error| {
-                tracing::debug!(engine = %engine.name(), %error, "engine request failed");
-                error.failure_kind()
+        if engine_requests.len() == 1 {
+            let engine_request = engine_requests
+                .into_iter()
+                .next()
+                .expect("length checked above");
+            let response = self
+                .network
+                .fetch(engine_request, timeout, Some(&self.cache), engine.proxy())
+                .await
+                .map_err(|error| {
+                    tracing::debug!(engine = %engine.name(), %error, "engine request failed");
+                    error.failure_kind()
+                })?;
+            let items = engine.parse(&response, &request.query).map_err(|error| {
+                tracing::debug!(engine = %engine.name(), %error, "engine response rejected");
+                FailureKind::from(&error)
             })?;
-        let items = engine.parse(&response, &request.query).map_err(|error| {
-            tracing::debug!(engine = %engine.name(), %error, "engine response rejected");
-            FailureKind::from(&error)
-        })?;
+            return check_quality(engine.name(), &request.query, items);
+        }
+        if engine_requests.is_empty() {
+            return Err(FailureKind::Other);
+        }
+        let deadline = Instant::now() + timeout;
+        let fetches = engine_requests.into_iter().map(|engine_request| {
+            let network = &self.network;
+            let cache = &self.cache;
+            let proxy = engine.proxy();
+            async move {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(crate::network::NetworkError::Timeout);
+                }
+                network
+                    .fetch(engine_request, remaining, Some(cache), proxy)
+                    .await
+            }
+        });
+        let outcomes = futures::future::join_all(fetches).await;
+        let mut responses = Vec::with_capacity(outcomes.len());
+        let mut first_failure = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(response) => responses.push(response),
+                Err(error) => {
+                    tracing::debug!(engine = %engine.name(), %error, "engine request failed");
+                    if first_failure.is_none() {
+                        first_failure = Some(error.failure_kind());
+                    }
+                }
+            }
+        }
+        if responses.is_empty() {
+            return Err(first_failure.unwrap_or(FailureKind::Other));
+        }
+        let items = engine
+            .parse_responses(&responses, &request.query)
+            .map_err(|error| {
+                tracing::debug!(engine = %engine.name(), %error, "engine response rejected");
+                FailureKind::from(&error)
+            })?;
         check_quality(engine.name(), &request.query, items)
     }
 
@@ -3096,6 +3144,154 @@ mod orchestration_tests {
             .expect("the skipped engine is still reported");
         assert_eq!(entry.error_type, "circuit open");
         assert!(entry.suspended, "a skipped engine is reported as suspended");
+    }
+
+    /// A network engine whose `build_requests` returns one request per path and
+    /// whose `parse_responses` turns each response body into a result title.
+    struct FakeMultiEngine {
+        meta: EngineMeta,
+        base_url: String,
+        paths: Vec<String>,
+    }
+
+    impl FakeMultiEngine {
+        fn new(base_url: String, paths: &[&str]) -> Arc<Self> {
+            let config = crate::settings::EngineConfig::new("multi", "fake", "multi", &["general"]);
+            let meta = EngineMeta::from_config(
+                &config,
+                crate::engine::EngineDefaults {
+                    categories: &["general"],
+                    shortcut: "multi",
+                    ..Default::default()
+                },
+            );
+            Arc::new(Self {
+                meta,
+                base_url: base_url.trim_end_matches('/').to_string(),
+                paths: paths.iter().map(|path| (*path).to_string()).collect(),
+            })
+        }
+    }
+
+    impl Engine for FakeMultiEngine {
+        fn meta(&self) -> &EngineMeta {
+            &self.meta
+        }
+        fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
+            self.build_requests(query, pageno)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| EngineError::Message("no requests".into()))
+        }
+        fn parse(
+            &self,
+            response: &EngineResponse,
+            query: &Query,
+        ) -> Result<Vec<EngineItem>, EngineError> {
+            self.parse_responses(std::slice::from_ref(response), query)
+        }
+        fn build_requests(
+            &self,
+            _query: &Query,
+            _pageno: u32,
+        ) -> Result<Vec<EngineRequest>, EngineError> {
+            Ok(self
+                .paths
+                .iter()
+                .map(|path| EngineRequest::get(format!("{}{path}", self.base_url)))
+                .collect())
+        }
+        fn parse_responses(
+            &self,
+            responses: &[EngineResponse],
+            _query: &Query,
+        ) -> Result<Vec<EngineItem>, EngineError> {
+            Ok(responses
+                .iter()
+                .map(|response| {
+                    let path = response
+                        .final_url
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    EngineItem::Result(SearchResult::new(
+                        format!("https://example.com/{path}"),
+                        response.text(),
+                    ))
+                })
+                .collect())
+        }
+    }
+
+    async fn multi_request_server() -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new()
+            .route("/shop/a", axum::routing::get(|| async { "shop a" }))
+            .route("/shop/b", axum::routing::get(|| async { "shop b" }))
+            .route(
+                "/fail/a",
+                axum::routing::get(|| async { (axum::http::StatusCode::NOT_FOUND, "missing") }),
+            )
+            .route(
+                "/fail/b",
+                axum::routing::get(|| async { (axum::http::StatusCode::NOT_FOUND, "missing") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), server)
+    }
+
+    fn multi_titles(items: &[EngineItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                EngineItem::Result(result) => Some(result.title.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn multi_request_engine_parses_all_responses_in_order() {
+        let (base_url, server) = multi_request_server().await;
+        let engine: EngineHandle = FakeMultiEngine::new(base_url, &["/shop/a", "/shop/b"]);
+        let searcher = searcher(vec![Arc::clone(&engine)]);
+        let request = SearchRequest::new(query("multi", &searcher.registry));
+        let items = searcher
+            .run_engine_inner(&engine, &request, Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(multi_titles(&items), ["shop a", "shop b"]);
+    }
+
+    #[tokio::test]
+    async fn multi_request_engine_keeps_the_others_when_one_fails() {
+        let (base_url, server) = multi_request_server().await;
+        let engine: EngineHandle = FakeMultiEngine::new(base_url, &["/shop/a", "/fail/a"]);
+        let searcher = searcher(vec![Arc::clone(&engine)]);
+        let request = SearchRequest::new(query("multi", &searcher.registry));
+        let items = searcher
+            .run_engine_inner(&engine, &request, Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(multi_titles(&items), ["shop a"]);
+    }
+
+    #[tokio::test]
+    async fn multi_request_engine_reports_a_failure_when_every_request_fails() {
+        let (base_url, server) = multi_request_server().await;
+        let engine: EngineHandle = FakeMultiEngine::new(base_url, &["/fail/a", "/fail/b"]);
+        let searcher = searcher(vec![Arc::clone(&engine)]);
+        let request = SearchRequest::new(query("multi", &searcher.registry));
+        let error = searcher
+            .run_engine_inner(&engine, &request, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(error, FailureKind::Http);
     }
 }
 #[cfg(test)]

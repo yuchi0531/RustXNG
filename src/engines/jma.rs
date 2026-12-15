@@ -121,7 +121,7 @@ impl Engine for Jma {
         let tokens = specific_tokens(&query.query_text());
         let mut results = Vec::new();
         for item in items {
-            let title = json_str(item, "ttl");
+            let ttl = json_str(item, "ttl");
             let hypocenter = json_str(item, "anm");
             let magnitude = json_str(item, "mag");
             let max_intensity = json_str(item, "maxi");
@@ -131,7 +131,7 @@ impl Engine for Jma {
 
             if !tokens.is_empty() {
                 let haystack = [
-                    title.as_str(),
+                    ttl.as_str(),
                     hypocenter.as_str(),
                     magnitude.as_str(),
                     max_intensity.as_str(),
@@ -144,10 +144,21 @@ impl Engine for Jma {
                 }
             }
 
-            let title = if title.trim().is_empty() {
+            // Every feed entry's `ttl` is the same ("震源・震度情報"), so the
+            // title has to name the event to stay distinct across results.
+            let title = if ttl.trim().is_empty() {
                 hypocenter.clone()
+            } else if hypocenter.trim().is_empty() {
+                ttl.clone()
+            } else if magnitude.trim().is_empty() {
+                format!("{}（{}）", ttl.trim(), hypocenter.trim())
             } else {
-                title
+                format!(
+                    "{}（{} M{}）",
+                    ttl.trim(),
+                    hypocenter.trim(),
+                    magnitude.trim()
+                )
             };
             if title.trim().is_empty() {
                 continue;
@@ -235,7 +246,7 @@ mod tests {
         assert_eq!(items.len(), 3);
         match &items[0] {
             EngineItem::Result(result) => {
-                assert_eq!(result.title, "震源・震度情報");
+                assert_eq!(result.title, "震源・震度情報（愛知県東部 M3.3）");
                 assert_eq!(result.url, ENTRY_URL);
                 assert_eq!(
                     result.content,
@@ -286,6 +297,41 @@ mod tests {
     }
 
     #[test]
+    fn titles_are_distinct_and_pass_the_quality_check() {
+        use std::collections::HashSet;
+
+        let items = parse(FIXTURE, "地震", engine());
+        let titles: Vec<&str> = items
+            .iter()
+            .filter_map(|item| match item {
+                EngineItem::Result(result) => Some(result.title.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles.len(), 3);
+        let unique: HashSet<&str> = titles.iter().copied().collect();
+        assert_eq!(unique.len(), titles.len());
+        assert_eq!(
+            crate::quality::inspect(&query("地震"), &items),
+            None,
+            "distinct titles must pass the repeated-results check"
+        );
+
+        // An entry without a hypocenter falls back to `ttl`.
+        let items = parse(
+            r#"[{"ttl":"震源・震度情報","anm":"","mag":"3.0"}]"#,
+            "地震",
+            engine(),
+        );
+        match &items[0] {
+            EngineItem::Result(result) => assert_eq!(result.title, "震源・震度情報"),
+            _ => panic!("expected a result"),
+        }
+        // Both empty: skipped.
+        assert!(parse(r#"[{"ttl":"","anm":"","mag":"3.0"}]"#, "地震", engine()).is_empty());
+    }
+
+    #[test]
     fn a_generic_query_keeps_the_whole_feed() {
         for text in ["地震", "quake", "地震 情報", ""] {
             assert_eq!(parse(FIXTURE, text, engine()).len(), 3, "query: {text}");
@@ -298,7 +344,7 @@ mod tests {
         assert_eq!(items.len(), 1);
         match &items[0] {
             EngineItem::Result(result) => {
-                assert_eq!(result.title, "震源・震度情報");
+                assert_eq!(result.title, "震源・震度情報（愛知県東部 M3.3）");
                 assert_eq!(
                     result.metadata.get("hypocenter").map(String::as_str),
                     Some("愛知県東部")

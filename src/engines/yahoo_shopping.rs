@@ -6,21 +6,24 @@
 //! its `searchResults.items` slot structure does not expose exact-match
 //! filtering or reliable paging). Paging is 0-based in the path — `/0/` is
 //! page 1 and the next page appends `/{offset}/2/`. Result cards are
-//! `div[class*="SearchResultItem"]`; the class is a CSS Modules hash that
-//! changes per deployment, so the selector matches the `SearchResultItem`
-//! prefix. Inside a card, the image link `a` points at the store product
-//! page (`https://store.shopping.yahoo.co.jp/<shop>/<id>.html` — the same
-//! shape the frima cross-marketplace feed returns), the title is
+//! `div.SearchResult_SearchResultItem__<hash>`; only the card-level class is
+//! accepted (nested elements such as
+//! `SearchResult_SearchResultItem__contents__<hash>` also contain the prefix
+//! but are not cards). Inside a card, the image link `a` points at the store
+//! product page (`https://store.shopping.yahoo.co.jp/<shop>/<id>.html` — the
+//! same shape the frima cross-marketplace feed returns), the title is
 //! `span[class*="ItemTitle_SearchResultItemTitle"]` and the price is
 //! `span[class*="ItemPrice_ItemPrice"]` (a number string, sometimes with
 //! thousands separators and a `円` suffix).
 //!
 //! URLs go through the shared `normalise_url` (see `crate::engine::util`),
 //! which frima uses too, so an item found here and in frima dedups to one
-//! result at the aggregation layer.
+//! result at the aggregation layer. Extracted results are also deduplicated by
+//! normalised URL within the page.
 //!
 //! The entry ships disabled; see docs/PROVIDERS.md for the review state.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::engine::util::*;
@@ -44,8 +47,30 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 
 const BASE_URL: &str = "https://shopping.yahoo.co.jp";
 
+/// Prefix of a card-level CSS Modules class. Nested elements reuse the prefix
+/// with another `__segment__hash` suffix (for example
+/// `SearchResult_SearchResultItem__contents__WO5EH`), so the filter below
+/// rejects any token with a second `__`.
+const CARD_CLASS_PREFIX: &str = "SearchResult_SearchResultItem__";
+
 /// One result card; the hashed CSS Modules suffix changes per deployment.
 const RESULTS_SELECTOR: &str = "div[class*=\"SearchResultItem\"]";
+
+/// Whether this element is a top-level result card rather than one of its
+/// nested `SearchResultItem__segment__hash` descendants.
+fn is_result_card(element: scraper::ElementRef<'_>) -> bool {
+    element
+        .value()
+        .attr("class")
+        .map(|classes| {
+            classes.split_whitespace().any(|token| {
+                token
+                    .strip_prefix(CARD_CLASS_PREFIX)
+                    .is_some_and(|suffix| !suffix.contains("__"))
+            })
+        })
+        .unwrap_or(false)
+}
 
 /// Yahoo!ショッピング (Yahoo! Shopping).
 pub struct YahooShopping {
@@ -131,13 +156,20 @@ impl Engine for YahooShopping {
         let body = response.text();
         let html = parse_html(&body);
         let mut results = Vec::new();
+        let mut seen = HashSet::new();
         for element in select_elements(&html, RESULTS_SELECTOR)? {
+            if !is_result_card(element) {
+                continue;
+            }
             let Some(href) = attr_of(element, "a[href*=\"store.shopping.yahoo.co.jp\"]", "href")
             else {
                 continue;
             };
             let url = normalise_url(&href);
             if url.is_empty() {
+                continue;
+            }
+            if !seen.insert(url.clone()) {
                 continue;
             }
             let title = text_of(element, "span[class*=\"ItemTitle_SearchResultItemTitle\"]")
@@ -178,8 +210,13 @@ mod tests {
       <a href="https://store.shopping.yahoo.co.jp/logicool/m185cga.html">
         <img src="https://shopping.yahoo.co.jp/img/logicool/m185cga.jpg" alt="">
       </a>
-      <span class="ItemTitle_SearchResultItemTitle__def456">ロジクール ワイヤレスマウス M185CG</span>
-      <span class="ItemPrice_ItemPrice__ghi789">1,230</span>
+      <div class="SearchResult_SearchResultItem__contents__WO5EH">
+        <a href="https://store.shopping.yahoo.co.jp/logicool/m185cga.html?sc_i=1-2-img">
+          <img src="https://shopping.yahoo.co.jp/img/logicool/m185cga.jpg" alt="">
+        </a>
+        <span class="ItemTitle_SearchResultItemTitle__def456">ロジクール ワイヤレスマウス M185CG</span>
+        <span class="ItemPrice_ItemPrice__ghi789">1,230</span>
+      </div>
     </div>
     <div class="SearchResult_SearchResultItem__xyz000">
       <a href="https://store.shopping.yahoo.co.jp/example/mouse-2.html">
@@ -242,7 +279,8 @@ mod tests {
     #[test]
     fn parses_cards_price_and_thumbnail() {
         let items = parse(FIXTURE);
-        // The priceless card is dropped.
+        // The nested contents div is not a card, so the first product is
+        // extracted once; the priceless card is dropped.
         assert_eq!(items.len(), 2);
         match &items[0] {
             EngineItem::Result(result) => {
@@ -365,6 +403,28 @@ mod tests {
         </div>
         </body></html>"#;
         assert!(parse(fixture).is_empty());
+    }
+
+    #[test]
+    fn deduplicates_cards_by_normalised_url() {
+        let fixture = r#"
+        <html><body>
+        <div class="SearchResult_SearchResultItem__abc123">
+          <a href="https://store.shopping.yahoo.co.jp/logicool/m185cga.html?sc_i=1-2-img">
+            <img src="https://shopping.yahoo.co.jp/img/logicool/m185cga.jpg" alt="">
+          </a>
+          <span class="ItemTitle_SearchResultItemTitle__def456">ワイヤレスマウス</span>
+          <span class="ItemPrice_ItemPrice__ghi789">1,230</span>
+        </div>
+        <div class="SearchResult_SearchResultItem__abc456">
+          <a href="https://store.shopping.yahoo.co.jp/logicool/m185cga.html?sc_i=1-2-tit">
+            <img src="https://shopping.yahoo.co.jp/img/logicool/m185cga.jpg" alt="">
+          </a>
+          <span class="ItemTitle_SearchResultItemTitle__def789">ワイヤレスマウス</span>
+          <span class="ItemPrice_ItemPrice__ghi012">1,230</span>
+        </div>
+        </body></html>"#;
+        assert_eq!(parse(fixture).len(), 1);
     }
 
     #[test]

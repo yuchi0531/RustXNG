@@ -1,16 +1,20 @@
 //! Frima-prize engine (no upstream searx equivalent).
 // engine-id: frima
 //!
-//! フリプラ (frima-prize.com) searches nine Japanese marketplaces at once and
-//! answers with one JSON document holding all of them, so a single request
-//! covers Amazon, 楽天, Yahoo!ショッピング, 価格.com, メルカリ, ヤフオク,
-//! ラクマ, ジモティー and Yahoo!フリマ.
+//! フリプラ (frima-prize.com) searches nine Japanese marketplaces: Amazon,
+//! 楽天, Yahoo!ショッピング, 価格.com, メルカリ, ヤフオク, ラクマ, ジモティー
+//! and Yahoo!フリマ.
 //!
 //! The endpoint is the one the site's own front end calls
-//! (`/price-compare/search`), not a documented API, and it is not paginated:
-//! the engine sends the keyword only, with no `page` or `limit` parameter.
-//! The server returns roughly 10 to 50 items per shop in one document; the
-//! per-shop cap (`per_shop`, default 10) is applied here, not by the server.
+//! (`/price-compare/search-shop`), not a documented API, and it is not
+//! paginated. The engine sends one request per shop (`shop=<key>`,
+//! `search_index=All`, `keyword=<query>`) — the framework fetches the nine
+//! requests concurrently and hands the responses to `parse_responses`. Each
+//! response is a JSON object `{"shop": ..., "items": [...], "error": ...}`; a
+//! shop that failed reports a non-null `error` (and usually no items) and is
+//! skipped while the other shops stay usable. The server returns roughly 10 to
+//! 50 items per shop; the per-shop cap (`per_shop`, default 10) is applied
+//! here, not by the server.
 //!
 //! Outbound links carry the operator's affiliate parameters (`tag=fima2021-22`
 //! plus the associate `linkCode` on Amazon, `rafcid=…` on 楽天) and 価格.com
@@ -38,6 +42,7 @@
 //!
 //! The entry ships disabled; see docs/PROVIDERS.md for the review state.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::util::*;
@@ -50,8 +55,8 @@ use crate::settings::EngineConfig;
 const DEFAULTS: EngineDefaults = EngineDefaults {
     categories: &["shopping"],
     shortcut: "frp",
-    // The endpoint returns every shop in one document and has no page
-    // parameter, so there is nothing for the framework to page through.
+    // One request per shop, fetched concurrently by the framework, and no
+    // page parameter upstream.
     paging: false,
     time_range_support: false,
     safesearch: false,
@@ -61,7 +66,7 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
     timeout: 12.0,
 };
 
-const BASE_URL: &str = "https://frima-prize.com/price-compare/search";
+const BASE_URL: &str = "https://frima-prize.com/price-compare/search-shop";
 
 /// The marketplace keys of the answer, in the order the site lists them.
 const SHOPS: &[&str] = &[
@@ -86,6 +91,7 @@ struct Candidate {
     url: String,
     title: String,
     store: String,
+    platform: String,
     condition: String,
     jan: String,
     asin: String,
@@ -148,12 +154,11 @@ impl Engine for Frima {
         &self.meta
     }
 
-    fn build_request(&self, query: &Query, _pageno: u32) -> Result<EngineRequest, EngineError> {
-        let pairs: Vec<(&str, String)> = vec![("keyword", query.query_text())];
-        Ok(
-            EngineRequest::get(format!("{BASE_URL}?{}", query_string(&pairs)))
-                .header("Accept", "application/json"),
-        )
+    fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
+        self.build_requests(query, pageno)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::Message("frima returned no requests".into()))
     }
 
     fn parse(
@@ -161,26 +166,57 @@ impl Engine for Frima {
         response: &EngineResponse,
         query: &Query,
     ) -> Result<Vec<EngineItem>, EngineError> {
-        match response.status {
-            429 => return Err(EngineError::TooManyRequests),
-            403 => return Err(EngineError::AccessDenied),
-            _ => {}
-        }
-        let json = response.json()?;
-        // A shop that did not answer is reported here; the others are still
-        // usable, so this is not an engine failure.
-        if let Some(errors) = json_path(&json, "errors").and_then(|value| value.as_array()) {
-            if !errors.is_empty() {
-                tracing::debug!(errors = errors.len(), "frima: some shops did not answer");
-            }
-        }
+        self.parse_responses(std::slice::from_ref(response), query)
+    }
+
+    fn build_requests(
+        &self,
+        query: &Query,
+        _pageno: u32,
+    ) -> Result<Vec<EngineRequest>, EngineError> {
+        Ok(SHOPS
+            .iter()
+            .map(|shop| {
+                let pairs: Vec<(&str, String)> = vec![
+                    ("keyword", query.query_text()),
+                    ("search_index", "All".to_string()),
+                    ("shop", (*shop).to_string()),
+                ];
+                EngineRequest::get(format!("{BASE_URL}?{}", query_string(&pairs)))
+                    .header("Accept", "application/json")
+            })
+            .collect())
+    }
+
+    fn parse_responses(
+        &self,
+        responses: &[EngineResponse],
+        query: &Query,
+    ) -> Result<Vec<EngineItem>, EngineError> {
         let tokens = query_tokens(&query.query_text());
-        let mut results = Vec::new();
-        for shop in SHOPS {
-            let Some(items) = json_path(&json, shop).and_then(|value| value.as_array()) else {
+        let mut order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<Candidate>> = HashMap::new();
+        for response in responses {
+            if response.status != 200 {
+                tracing::debug!(
+                    status = response.status,
+                    "frima: skipping non-200 shop response"
+                );
+                continue;
+            }
+            let Ok(json) = response.json() else {
+                tracing::debug!("frima: skipping malformed shop JSON response");
                 continue;
             };
-            let mut candidates = Vec::new();
+            let response_shop = json_str(&json, "shop");
+            if let Some(error) = json_path(&json, "error").filter(|value| !value.is_null()) {
+                // A shop that did not answer is reported here; the others are
+                // still usable, so this is not an engine failure.
+                tracing::debug!(shop = %response_shop, %error, "frima: a shop did not answer");
+            }
+            let Some(items) = json_path(&json, "items").and_then(|value| value.as_array()) else {
+                continue;
+            };
             for item in items {
                 let Some(price) = json_path(item, "price").and_then(|value| value.as_i64()) else {
                     continue;
@@ -204,17 +240,41 @@ impl Engine for Frima {
                 {
                     continue;
                 }
-                candidates.push(Candidate {
+                let platform = {
+                    let item_platform = json_str(item, "platform");
+                    if item_platform.is_empty() {
+                        response_shop.clone()
+                    } else {
+                        item_platform
+                    }
+                };
+                let group_key = if platform.is_empty() {
+                    response_shop.clone()
+                } else {
+                    platform.clone()
+                };
+                let candidate = Candidate {
                     price,
                     url,
                     title,
                     store: json_str(item, "shop"),
+                    platform,
                     condition: json_str(item, "condition"),
                     jan: json_str(item, "jan"),
                     asin: json_str(item, "asin"),
                     image: json_str(item, "image"),
-                });
+                };
+                if !groups.contains_key(&group_key) {
+                    order.push(group_key.clone());
+                }
+                groups.entry(group_key).or_default().push(candidate);
             }
+        }
+        let mut results = Vec::new();
+        for key in order {
+            let Some(mut candidates) = groups.remove(&key) else {
+                continue;
+            };
             // Cheapest first, like the site's own result list.
             candidates.sort_by_key(|candidate| candidate.price);
             for candidate in candidates.into_iter().take(self.per_shop) {
@@ -229,7 +289,7 @@ impl Engine for Frima {
                     .content(content.join(" | "))
                     .metadata("price", yen(candidate.price))
                     .metadata("shop", candidate.store)
-                    .metadata("platform", (*shop).to_string())
+                    .metadata("platform", candidate.platform)
                     .metadata("condition", candidate.condition)
                     .metadata("jan", candidate.jan)
                     .metadata("asin", candidate.asin);
@@ -247,14 +307,14 @@ impl Engine for Frima {
 mod tests {
     use super::*;
 
-    /// Trimmed from a live answer: one Amazon item carrying the affiliate
+    /// Trimmed from live responses: one Amazon item carrying the affiliate
     /// parameter, one Amazon item below the price floor, one Rakuten item with
     /// `rafcid`, one 価格.com item, and one ジモティー item whose title does not
     /// match the query.
-    const FIXTURE: &str = r#"{
-      "keyword": "ワイヤレスマウス",
-      "search_id": 59794,
-      "amazon": [
+    const AMAZON_RESPONSE: &str = r#"{
+      "shop": "amazon",
+      "error": null,
+      "items": [
         {"platform":"amazon","title":"ワイヤレスマウス M185CG グレー",
          "asin":"B0956X785M",
          "url":"https://www.amazon.co.jp/dp/B0956X785M?tag=fima2021-22&linkCode=osi&th=1&psc=1",
@@ -264,32 +324,45 @@ mod tests {
          "url":"https://www.amazon.co.jp/dp/B000000001","price":50,"shop":"Amazon.co.jp"},
         {"platform":"amazon","title":"価格の無い商品",
          "url":"https://www.amazon.co.jp/dp/B000000002","price":null,"shop":"Amazon.co.jp"}
-      ],
-      "rakuten": [
+      ]
+    }"#;
+
+    const RAKUTEN_RESPONSE: &str = r#"{
+      "shop": "rakuten",
+      "error": null,
+      "items": [
         {"platform":"rakuten","title":"ワイヤレスマウス 静音 5ボタン",
          "url":"https://item.rakuten.co.jp/example/mouse-1/?rafcid=wsc_i_is_784c4adf",
          "price":2780,"shop":"サンプル商店","condition":"新品"}
-      ],
-      "yahoo_shop": [],
-      "kakaku": [
+      ]
+    }"#;
+
+    const KAKAKU_RESPONSE: &str = r#"{
+      "shop": "kakaku",
+      "error": null,
+      "items": [
         {"platform":"kakaku","title":"M-XGM30BBSK",
          "url":"https://kakaku.com/ksearch/jump/paid/?u=https%3a%2f%2fwww.esupply.co.jp%2fItemPage%2fEZ4-MA050BK&h=18db259cf358759ad3b6d02b295e658e&m=1028&pid=1028_s100051_EZ4-MA050BK&p=1&pft=1&pep=c3",
          "price":3370,"shop":"価格.com 最安値","condition":"新品","review_avg":4.5}
-      ],
-      "yahoo": [],
-      "jmty": [
+      ]
+    }"#;
+
+    const JMTY_RESPONSE: &str = r#"{
+      "shop": "jmty",
+      "error": null,
+      "items": [
         {"platform":"jmty","title":"ミッキーマウスぬいぐるみ",
          "url":"https://jmty.jp/fukuoka/sale-toy/article-1kotzc",
          "price":110,"shop":"ジモティー (福岡)","condition":"中古"}
-      ],
-      "mercari": [],
-      "rakuma": [],
-      "paypayfrima": [],
-      "summary": {"amazon_min": 999, "rakuten_min": 2780},
-      "errors": [],
-      "enabled_sites": ["amazon","rakuten","yahoo_shop","kakaku","yahoo","jmty","mercari","rakuma","paypayfrima"],
-      "condition_filter": ""
+      ]
     }"#;
+
+    const FIXTURE: &[&str] = &[
+        AMAZON_RESPONSE,
+        RAKUTEN_RESPONSE,
+        KAKAKU_RESPONSE,
+        JMTY_RESPONSE,
+    ];
 
     fn engine_with(extra: &[(&str, toml::Value)]) -> Arc<Frima> {
         let mut config = EngineConfig::new("frima", "frima", "frp", &["shopping"]);
@@ -307,27 +380,35 @@ mod tests {
         Query::parse(text, &crate::engine::EngineRegistry::default(), &[])
     }
 
-    fn parse(fixture: &str, text: &str, engine: Arc<Frima>) -> Vec<EngineItem> {
-        let response = EngineResponse::new(200, BASE_URL, fixture.as_bytes().to_vec());
-        engine.parse(&response, &query(text)).unwrap()
+    fn parse(fixtures: &[&str], text: &str, engine: Arc<Frima>) -> Vec<EngineItem> {
+        let responses: Vec<EngineResponse> = fixtures
+            .iter()
+            .map(|fixture| EngineResponse::new(200, BASE_URL, fixture.as_bytes().to_vec()))
+            .collect();
+        engine.parse_responses(&responses, &query(text)).unwrap()
     }
 
     #[test]
-    fn builds_the_search_request() {
-        let request = engine()
-            .build_request(&query("ワイヤレス マウス"), 1)
+    fn builds_one_request_per_shop() {
+        let requests = engine()
+            .build_requests(&query("ワイヤレス マウス"), 1)
             .unwrap();
-        assert_eq!(
-            request.url,
-            "https://frima-prize.com/price-compare/search?keyword=%E3%83%AF%E3%82%A4%E3%83%A4%E3%83%AC%E3%82%B9%20%E3%83%9E%E3%82%A6%E3%82%B9"
-        );
-        assert_eq!(
-            request
-                .headers
-                .get("accept")
-                .map(|value| value.to_str().unwrap()),
-            Some("application/json")
-        );
+        assert_eq!(requests.len(), SHOPS.len());
+        for (request, shop) in requests.iter().zip(SHOPS) {
+            assert_eq!(
+                request.url,
+                format!(
+                    "https://frima-prize.com/price-compare/search-shop?keyword=%E3%83%AF%E3%82%A4%E3%83%A4%E3%83%AC%E3%82%B9%20%E3%83%9E%E3%82%A6%E3%82%B9&search_index=All&shop={shop}"
+                )
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("accept")
+                    .map(|value| value.to_str().unwrap()),
+                Some("application/json")
+            );
+        }
     }
 
     #[test]
@@ -394,6 +475,23 @@ mod tests {
     }
 
     #[test]
+    fn platform_falls_back_to_the_response_shop() {
+        let fixture = r#"{"shop":"rakuten","error":null,"items":[
+            {"title":"マウス","url":"https://item.rakuten.co.jp/example/1/","price":200}
+        ]}"#;
+        let items = parse(&[fixture], "マウス", engine());
+        match &items[0] {
+            EngineItem::Result(result) => {
+                assert_eq!(
+                    result.metadata.get("platform").map(String::as_str),
+                    Some("rakuten")
+                );
+            }
+            _ => panic!("expected a result"),
+        }
+    }
+
+    #[test]
     fn drops_the_operators_affiliate_parameters() {
         let items = parse(FIXTURE, "ワイヤレスマウス", engine());
         let urls: Vec<String> = items
@@ -423,10 +521,10 @@ mod tests {
     fn a_relay_with_a_non_absolute_u_stays_unchanged() {
         // A relay that does not hide an absolute URL in `u=` cannot be unwound,
         // so it is passed through untouched.
-        let fixture = r#"{"keyword":"マウス","kakaku":[
+        let fixture = r#"{"shop":"kakaku","error":null,"items":[
             {"title":"マウス A","url":"https://kakaku.com/ksearch/jump/paid/?u=abc&h=1","price":100}
-        ],"errors":[]}"#;
-        let items = parse(fixture, "マウス", engine());
+        ]}"#;
+        let items = parse(&[fixture], "マウス", engine());
         match &items[0] {
             EngineItem::Result(result) => {
                 assert_eq!(
@@ -465,13 +563,13 @@ mod tests {
 
     #[test]
     fn keeps_only_the_cheapest_items_per_shop() {
-        let fixture = r#"{"keyword":"マウス","amazon":[
+        let fixture = r#"{"shop":"amazon","error":null,"items":[
             {"title":"マウス B","url":"https://www.amazon.co.jp/dp/B","price":300},
             {"title":"マウス A","url":"https://www.amazon.co.jp/dp/A","price":200},
             {"title":"マウス C","url":"https://www.amazon.co.jp/dp/C","price":100}
-        ],"errors":[]}"#;
+        ]}"#;
         let items = parse(
-            fixture,
+            &[fixture],
             "マウス",
             engine_with(&[("per_shop", toml::Value::Integer(2))]),
         );
@@ -524,36 +622,38 @@ mod tests {
 
     #[test]
     fn an_empty_answer_is_not_an_error() {
-        let fixture = r#"{"keyword":"zzz","amazon":[],"rakuten":[],"yahoo_shop":[],
-            "kakaku":[],"yahoo":[],"jmty":[],"mercari":[],"rakuma":[],"paypayfrima":[],
-            "errors":[],"enabled_sites":[]}"#;
-        assert!(parse(fixture, "zzz", engine()).is_empty());
+        let fixture = r#"{"shop":"amazon","error":null,"items":[]}"#;
+        assert!(parse(&[fixture], "zzz", engine()).is_empty());
     }
 
     #[test]
     fn a_shop_that_failed_does_not_fail_the_engine() {
-        let fixture = r#"{"keyword":"マウス","amazon":[
+        let failed = r#"{"shop":"mercari","items":[],"error":{"message":"timeout"}}"#;
+        let items = parse(&[AMAZON_RESPONSE, failed], "ワイヤレスマウス", engine());
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            EngineItem::Result(result) => assert_eq!(
+                result.url,
+                "https://www.amazon.co.jp/dp/B0956X785M?th=1&psc=1"
+            ),
+            _ => panic!("expected a result"),
+        }
+    }
+
+    #[test]
+    fn skips_non_200_and_malformed_responses() {
+        let good = r#"{"shop":"amazon","error":null,"items":[
             {"title":"マウス A","url":"https://www.amazon.co.jp/dp/A","price":200}
-        ],"errors":[{"shop":"mercari","message":"timeout"}]}"#;
-        assert_eq!(parse(fixture, "マウス", engine()).len(), 1);
-    }
-
-    #[test]
-    fn rate_limiting_is_reported() {
-        let response = EngineResponse::new(429, BASE_URL, b"{}".to_vec());
-        assert!(matches!(
-            engine().parse(&response, &query("マウス")),
-            Err(EngineError::TooManyRequests)
-        ));
-    }
-
-    #[test]
-    fn a_non_json_answer_is_a_parse_error() {
-        let response = EngineResponse::new(200, BASE_URL, b"<html>nope</html>".to_vec());
-        assert!(matches!(
-            engine().parse(&response, &query("マウス")),
-            Err(EngineError::Parse(_))
-        ));
+        ]}"#;
+        let responses = vec![
+            EngineResponse::new(500, BASE_URL, b"oops".to_vec()),
+            EngineResponse::new(200, BASE_URL, b"<html>nope</html>".to_vec()),
+            EngineResponse::new(200, BASE_URL, good.as_bytes().to_vec()),
+        ];
+        let items = engine()
+            .parse_responses(&responses, &query("マウス"))
+            .unwrap();
+        assert_eq!(items.len(), 1);
     }
 
     #[test]
