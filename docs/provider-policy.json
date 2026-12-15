@@ -47,6 +47,15 @@
       "status": "restricted_html",
       "decision": "disabled_by_default_pending_permission"
     },
+    "google_cse": {
+      "review_date": "2026-12-15",
+      "standard_allowed": false,
+      "request_url": "https://cse.google.com/cse/element/v1",
+      "access_method": "JSONP (Google CSE widget endpoint; token from www.google.com/cse/cse.js)",
+      "terms_url": "https://developers.google.com/custom-search/docs/element",
+      "status": "restricted_jsonp",
+      "decision": "disabled_by_default_pending_permission"
+    },
     "mojeek": {
       "review_date": "2026-11-03",
       "standard_allowed": false,

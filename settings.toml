@@ -254,6 +254,18 @@ shortcut = "ddg"
 categories = ["general", "web"]
 disabled = true  # the site blocks automated queries (CAPTCHA / access denied / 429 on the first request, 2026-11-04)
 
+# Google CSE public widget endpoint (token from cse.js, no API key). Uses the
+# public blackle.com cx by default; endpoint/third-party cx/terms are unreviewed.
+# See docs/PROVIDERS.md.
+[[engines]]
+name = "google_cse"
+engine = "google_cse"
+shortcut = "g"
+categories = ["general", "web"]
+paging = true
+timeout = 8.0
+disabled = true  # public CSE widget endpoint / third-party cx; terms review pending.
+
 [[engines]]
 name = "bing"
 engine = "bing"

@@ -109,6 +109,7 @@ pub mod github_code;
 pub mod gitlab;
 pub mod gmx;
 pub mod goodreads;
+pub mod google_cse;
 pub mod grokipedia;
 pub mod hackernews;
 pub mod hex;
@@ -331,6 +332,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "bandcamp" => bandcamp::Bandcamp::from_config(config)?,
         "genius" => genius::Genius::from_config(config)?,
         "goodreads" => goodreads::Goodreads::from_config(config)?,
+        "google_cse" => google_cse::GoogleCse::from_config(config)?,
         "imdb" => imdb::Imdb::from_config(config)?,
         "mixcloud" => mixcloud::Mixcloud::from_config(config)?,
         "soundcloud" => soundcloud::Soundcloud::from_config(config)?,
