@@ -267,6 +267,7 @@ pub mod yandex_api;
 pub mod yandex_music;
 pub mod yep;
 pub mod yodobashi;
+pub mod youtube;
 pub mod zipcloud;
 pub mod zlibrary;
 
@@ -528,6 +529,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "tabelog" => tabelog::Tabelog::from_config(config)?,
         "jalan" => jalan::Jalan::from_config(config)?,
         "retty" => retty::Retty::from_config(config)?,
+        "youtube" => youtube::Youtube::from_config(config)?,
         other => {
             return Err(format!(
                 "engine {:?} uses the unknown engine type {other:?}",

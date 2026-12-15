@@ -2648,6 +2648,19 @@ paging = true
 timeout = 10.0
 disabled = true  # HTML automation and terms are unreviewed; enable only after review.
 
+# YouTube video search. Scrapes the server-rendered ytInitialData JSON from the
+# search page; paging is not implemented (the page parameter is ignored and the
+# next page needs a youtubei continuation POST). Automated access/terms are
+# unreviewed. See docs/PROVIDERS.md.
+[[engines]]
+name = "youtube"
+engine = "youtube"
+shortcut = "yt"
+categories = ["videos", "music"]
+paging = false
+timeout = 10.0
+disabled = true  # HTML automation and terms are unreviewed; enable only after review.
+
 # Model Context Protocol。
 # http = true で HTTP リスナーに /mcp を公開する（既定 false）。
 # リモートのエージェントへ read_page と同じ取得能力を渡すため、既定では閉じる。

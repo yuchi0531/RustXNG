@@ -56,6 +56,15 @@
       "status": "restricted_jsonp",
       "decision": "disabled_by_default_pending_permission"
     },
+    "youtube": {
+      "review_date": "2026-12-15",
+      "standard_allowed": false,
+      "request_url": "https://www.youtube.com/results",
+      "access_method": "HTML (ytInitialData)",
+      "terms_url": "https://www.youtube.com/static?template=terms",
+      "status": "restricted_html",
+      "decision": "disabled_by_default_pending_permission"
+    },
     "mojeek": {
       "review_date": "2026-11-03",
       "standard_allowed": false,
