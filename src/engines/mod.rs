@@ -27,6 +27,7 @@
 
 pub mod acfun;
 pub mod ahmia;
+pub mod aliexpress;
 pub mod alpinelinux;
 pub mod andisearch;
 pub mod annas_archive;
@@ -529,6 +530,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "tabelog" => tabelog::Tabelog::from_config(config)?,
         "jalan" => jalan::Jalan::from_config(config)?,
         "retty" => retty::Retty::from_config(config)?,
+        "aliexpress" => aliexpress::Aliexpress::from_config(config)?,
         "youtube" => youtube::Youtube::from_config(config)?,
         other => {
             return Err(format!(

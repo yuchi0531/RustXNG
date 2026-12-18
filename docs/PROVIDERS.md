@@ -78,6 +78,7 @@ Open-Meteoの無料経路は非商用限定、Mwmblの返却データはCC BY-NC
 | Retty | `retty.me/restaurant-search/search-result/` のHTML解析（Nuxt SSR） | [利用規約](https://retty.me/announce/tos/)と自動取得の可否は未確認（robots/ToSの確認待ち） | 許諾未確認のため既定無効 |
 | Google CSE | `cse.google.com/cse/element/v1` のJSONP（`cse.js`からトークン取得、既定は公開blackle.com cx） | [Element API案内](https://developers.google.com/custom-search/docs/element)と第三者cx・利用規約の適用範囲は未確認 | 許諾未確認のため既定無効 |
 | YouTube | `www.youtube.com/results` のHTML解析（埋め込み `ytInitialData` JSON） | [利用規約](https://www.youtube.com/static?template=terms)と自動取得・保存・再利用の可否は未確認 | 許諾未確認のため既定無効 |
+| AliExpress | `www.aliexpress.com/w/wholesale-` のHTML解析（埋め込み `_dida_config_._init_data_` JSON。punish のanti-botページあり） | [利用規約](https://www.aliexpress.com/p/terms-conditions.html)と自動取得・保存・再利用の可否は未確認 | 許諾未確認のため既定無効 |
 | Mojeek | `www.mojeek.com/search` のHTML解析 | [Terms §3(5)](https://www.mojeek.com/about/terms.html)は認可API利用者を除く自動アクセスと、事前同意のないスクレイピングを禁止 | 許諾未確認のため既定無効 |
 | Bing | `www.bing.com/search` のHTML解析 | [Microsoftサービス規約「BingおよびMSN」](https://www.microsoft.com/ja-jp/servicesagreement)には利用・再配布・独自製品での利用の制約がある | 2026-11-05に既定無効へ変更 |
 
@@ -150,8 +151,8 @@ Hacker News（Algolia）と Europe PMC も、自動利用についての規定�
 
 ## 全設定エントリの台帳
 
-[機械可読CSV](providers.csv)は同梱設定の全285エントリ（設定上有効35、無効250）を列挙します。[一次資料の確認記録](provider-policy.json)から、
-接続方式・規約URL・確認日・判断を載せます。**285件中154件は `unreviewed` のまま**で、すべて既定無効です。その他の無効な検索元には制限・登録条件などの確認記録があります。有効35件の条件付き確認と、無効な検索元の調査記録は区別します。
+[機械可読CSV](providers.csv)は同梱設定の全286エントリ（設定上有効35、無効251）を列挙します。[一次資料の確認記録](provider-policy.json)から、
+接続方式・規約URL・確認日・判断を載せます。**286件中154件は `unreviewed` のまま**で、すべて既定無効です。その他の無効な検索元には制限・登録条件などの確認記録があります。有効35件の条件付き確認と、無効な検索元の調査記録は区別します。
 現在の`clean`は事前に構築したローカル索引だけを検索するため、以前の公開API許可リストは使用しません。クロール済みコンテンツやWikipediaダンプの再利用条件は引き続き適用されます。外部APIが公開されていることと、RustXNGでの自動取得・保存・再配布の許可は別です。無効な検索元を含めた全件の監査が済んだわけではありません。
 
 `enabled_in_config` は `Settings::enabled_engines` と同じ設定上の条件です。初期化成功・認証の充足・

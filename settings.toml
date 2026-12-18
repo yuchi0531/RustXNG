@@ -2661,6 +2661,19 @@ paging = true
 timeout = 10.0
 disabled = true  # HTML automation and terms are unreviewed; enable only after review.
 
+# AliExpress product search. Scrapes the search page HTML and parses the
+# embedded `_dida_config_._init_data_` JSON (60 items per page). Rapid requests
+# trigger a punish anti-bot page (reported as captcha); HTML scraping / terms
+# are unreviewed. See docs/PROVIDERS.md.
+[[engines]]
+name = "aliexpress"
+engine = "aliexpress"
+shortcut = "ali"
+categories = ["shopping"]
+paging = true
+timeout = 10.0
+disabled = true  # HTML scraping / punish anti-bot / ToS unreviewed; enable only after review.
+
 # Model Context Protocol。
 # http = true で HTTP リスナーに /mcp を公開する（既定 false）。
 # リモートのエージェントへ read_page と同じ取得能力を渡すため、既定では閉じる。
