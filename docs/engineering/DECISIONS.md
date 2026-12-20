@@ -59,9 +59,10 @@ ADR 形式。各決定に「理由」「代替案」「影響」を付ける。�
 
 ## D25: media プロキシは html バケットで数える
 
-- 決定: `/image_proxy`・`/favicon_proxy`・`/autocompleter` は limiter の html バケットを使う（`/research` は JSON のまま）。
+- 決定: `/image_proxy`・`/autocompleter` は limiter の html バケットを使う（`/research` は JSON のまま）。
 - 理由: 上流は `format != html` のときだけ API_WINDOW を加算する。ページ表示の favicon で API 枠を食うのは上流不一致。
 - 影響: API 予算が検索 API 専用になる。burst/long は全リクエスト共通のまま。
+- 追記: 同じく画像を中継していた `/favicon_proxy` は、後に未使用のため削除した。
 
 ## D21: engine 例外は「有効な engine の base_url と search_url のホスト」に限る
 

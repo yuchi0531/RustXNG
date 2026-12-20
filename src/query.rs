@@ -18,12 +18,16 @@ use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
 use crate::categories;
 use crate::engine::EngineRegistry;
 use crate::external_bangs;
 use crate::locales;
+
+/// Bounds query analysis and upstream request sizes.
+pub(crate) const MAX_QUERY_CHARS: usize = 2048;
 
 /// Time ranges understood by the `time_range` request parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,17 +323,11 @@ impl Query {
                 }
             }
         }
-        // A valid, yet not selectable language code (upstream allows it too).
-        if is_language_code(value) || value == "auto" {
-            let normalised = if value == "auto" {
-                "auto".to_string()
-            } else {
-                normalise_locale(value)
-            };
-            if !self.languages.contains(&normalised) {
-                self.languages.push(normalised);
-                found = true;
-            }
+        if let Some(normalised) = bang_language_code(value)
+            && !self.languages.contains(&normalised)
+        {
+            self.languages.push(normalised);
+            found = true;
         }
         found
     }
@@ -409,12 +407,16 @@ impl Query {
         if let Some(language) = self
             .languages
             .first()
-            .filter(|language| language.as_str() != "auto" && language.as_str() != "all")
+            .and_then(|value| bang_language_code(value))
+            && !automatic
         {
-            return language.clone();
+            return language;
         }
-        if !automatic && !self.locale.is_empty() {
-            return self.locale.clone();
+        if !automatic
+            && let Some(locale) = language_code_value(&self.locale)
+            && !matches!(locale.as_str(), "auto" | "all")
+        {
+            return locale;
         }
         // Neither the UI nor the request chose a language: follow the query.
         // Japanese and Korean engines answer queries in their own language
@@ -507,7 +509,7 @@ impl Query {
 // ---------------------------------------------------------------------------
 
 /// The estimated search intent of a query, derived from lexical signals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchIntent {
     /// Broad topic exploration ("rust async runtime").
@@ -535,7 +537,7 @@ impl SearchIntent {
 }
 
 /// The freshness / recency requirement detected in a query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Freshness {
     /// No recency signal: results of any age are acceptable.
@@ -571,7 +573,7 @@ impl Freshness {
 }
 
 /// One search term with its estimated importance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QueryTerm {
     /// Lowercased, edge-punctuation-trimmed token (quoted phrases keep their words).
     pub text: String,
@@ -582,7 +584,7 @@ pub struct QueryTerm {
 }
 
 /// Structured, LLM-independent understanding of a query's search terms.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QueryUnderstanding {
     /// The search terms with whitespace collapsed (bangs excluded by the caller).
     pub normalized: String,
@@ -590,6 +592,10 @@ pub struct QueryUnderstanding {
     pub language: String,
     /// The dominant estimated intent.
     pub intent: SearchIntent,
+    /// Lexical score of `intent`: 0 without a signal, 1 for recency or a question
+    /// mark alone, 2 or more for an explicit domain signal.
+    #[serde(default)]
+    pub intent_confidence: u8,
     /// The detected freshness / recency requirement.
     pub freshness: Freshness,
     /// The terms in order of appearance, with importance weights.
@@ -643,16 +649,23 @@ impl QueryUnderstanding {
             }
         }
         let freshness = detect_freshness(&lower, &lower_tokens);
-        let intent = classify_intent(&lower, &lower_tokens, has_code, freshness);
+        let (intent, intent_confidence) =
+            classify_intent(&lower, &lower_tokens, has_code, freshness);
 
         Self {
             language: query_language(&normalized).to_string(),
             normalized,
             intent,
+            intent_confidence,
             freshness,
             terms,
             entities,
         }
+    }
+
+    /// Returns true when an explicit domain signal, not recency alone, set the intent.
+    pub fn has_strong_intent(&self) -> bool {
+        self.intent_confidence >= 2
     }
 
     /// Terms at or above `min_weight`, most important first (stable for ties).
@@ -700,7 +713,7 @@ const CONCEPTS: &[&[&str]] = &[
     &["documentation", "docs", "ドキュメント", "문서화"],
     &["installation", "install", "インストール", "설치"],
     &["configuration", "configure", "設定", "설정"],
-    &["price", "pricing", "価格", "가격"],
+    &["price", "pricing", "価格", "料金", "가격"],
 ];
 
 /// Do not match short Latin aliases inside words such as "email" or "html".
@@ -1022,14 +1035,82 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
     Freshness::Any
 }
 
-/// Score each intent from lexical signals and pick the winner; ties resolve in
-/// the declaration order below, informational is the zero-score default.
+/// Detects the Japanese/Korean word for "code" in its programming sense.
+///
+/// The bare word also ends postal, genetic, bar and power-cord compounds, so it
+/// needs a programming compound or a language name next to it.
+fn mentions_program_code(lower: &str) -> bool {
+    const COMPOUNDS: &[&str] = &[
+        "ソースコード",
+        "サンプルコード",
+        "プログラムコード",
+        "ソース コード",
+        "소스코드",
+        "소스 코드",
+        "샘플 코드",
+        "예제 코드",
+    ];
+    const CODE_PREFIXES: &[&str] = &[
+        "コード例",
+        "コード補完",
+        "コードレビュー",
+        "コードベース",
+        "コードを書",
+        "コードの書",
+        "코드 예제",
+        "코드 리뷰",
+        "코드리뷰",
+        "코드 작성",
+    ];
+    // "c", "go" and "swift" are left out: they also name guitar chords, games
+    // and bank codes.
+    const LANGUAGES: &[&str] = &[
+        "bash",
+        "c#",
+        "c++",
+        "css",
+        "golang",
+        "html",
+        "java",
+        "javascript",
+        "kotlin",
+        "php",
+        "python",
+        "ruby",
+        "rust",
+        "shell",
+        "sql",
+        "typescript",
+    ];
+    if COMPOUNDS.iter().any(|compound| lower.contains(compound)) {
+        return true;
+    }
+    if CODE_PREFIXES.iter().any(|prefix| {
+        lower.match_indices(prefix).any(|(start, _)| {
+            lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|character| !character.is_alphanumeric())
+        })
+    }) {
+        return true;
+    }
+    // Japanese glues the language to the noun ("pythonコード"), so split on script.
+    (lower.contains("コード") || lower.contains("코드"))
+        && lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '#')))
+            .any(|word| LANGUAGES.contains(&word))
+}
+
+/// Score each intent from lexical signals and pick the winner with its score;
+/// ties resolve in the declaration order below, informational is the zero-score
+/// default.
 fn classify_intent(
     lower: &str,
     lower_tokens: &[String],
     has_code: bool,
     freshness: Freshness,
-) -> SearchIntent {
+) -> (SearchIntent, u8) {
     const NEWS_TOKENS: &[&str] = &[
         "news",
         "breaking",
@@ -1078,14 +1159,11 @@ fn classify_intent(
         "バグ",
         "コンパイル",
         "トレースバック",
-        "ソースコード",
-        "コード",
         "実装",
         "関数",
         "クラス",
         "버그",
         "에러",
-        "코드",
         "구현",
         "예외",
         "컴파일",
@@ -1134,7 +1212,7 @@ fn classify_intent(
     let token_in = |list: &[&str]| lower_tokens.iter().any(|t| list.contains(&t.as_str()));
     let contains = |list: &[&str]| list.iter().any(|p| lower.contains(p));
 
-    let mut news = 0u32;
+    let mut news = 0u8;
     if token_in(NEWS_TOKENS) || contains(NEWS_SUBSTRINGS) {
         news += 2;
     }
@@ -1143,21 +1221,21 @@ fn classify_intent(
         news += 1;
     }
 
-    let mut code = 0u32;
+    let mut code = 0u8;
     // Count English code words (capped): "fix a borrow error" beats a lone "how".
     let code_hits = lower_tokens
         .iter()
         .filter(|t| CODE_TOKENS_EN.contains(&t.as_str()))
         .count();
-    code += 2 * code_hits.min(2) as u32;
-    if contains(CODE_SUBSTRINGS_JA_KO) {
+    code += 2 * code_hits.min(2) as u8;
+    if contains(CODE_SUBSTRINGS_JA_KO) || mentions_program_code(lower) {
         code += 2;
     }
     if has_code {
         code += 2;
     }
 
-    let mut factual = 0u32;
+    let mut factual = 0u8;
     if lower_tokens
         .first()
         .is_some_and(|t| QUESTION_STARTERS.contains(&t.as_str()))
@@ -1171,7 +1249,7 @@ fn classify_intent(
         factual += 3;
     }
 
-    let mut navigational = 0u32;
+    let mut navigational = 0u8;
     if lower_tokens.iter().any(|t| is_domain_like(t)) {
         navigational += 2;
     }
@@ -1189,14 +1267,14 @@ fn classify_intent(
         (SearchIntent::Navigational, navigational),
     ];
     let mut best = SearchIntent::Informational;
-    let mut best_score = 0u32;
+    let mut best_score = 0u8;
     for (intent, score) in scored {
         if score > best_score {
             best = intent;
             best_score = score;
         }
     }
-    best
+    (best, best_score)
 }
 
 /// The language a query's script implies: Japanese kana/CJK, Korean hangul,
@@ -1204,7 +1282,15 @@ fn classify_intent(
 /// chose a language.
 pub(crate) fn query_language(query: &str) -> &'static str {
     if query.chars().any(|c| {
-        matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff)
+        matches!(
+            c as u32,
+            0x3040..=0x30ff
+                | 0x3400..=0x4dbf
+                | 0x4e00..=0x9fff
+                | 0xf900..=0xfaff
+                | 0xff61..=0xff9f
+                | 0x20000..=0x323af
+        )
     }) {
         "ja"
     } else if query.chars().any(|c| {
@@ -1222,7 +1308,7 @@ pub(crate) fn query_language(query: &str) -> &'static str {
 /// A request language value normalised like a `:lang` code, or `None`
 /// when the value is not a language code (and not `auto` or `all`; upstream
 /// accepts `all` as "every language").
-fn language_code_value(value: &str) -> Option<String> {
+pub(crate) fn language_code_value(value: &str) -> Option<String> {
     let lowered = value.trim().to_lowercase().replace('_', "-");
     if lowered == "auto" || lowered == "all" {
         return Some(lowered);
@@ -1246,7 +1332,12 @@ fn normalise_locale(value: &str) -> String {
     }
 }
 
-fn is_language_code(value: &str) -> bool {
+fn bang_language_code(value: &str) -> Option<String> {
+    language_code_value(value)
+        .or_else(|| is_valid_language_code(value).then(|| normalise_locale(value)))
+}
+
+fn is_valid_language_code(value: &str) -> bool {
     let mut parts = value.split('-');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(language), None, None) => {
@@ -1678,6 +1769,82 @@ mod tests {
         // No news word, but a recency word nudges towards news.
         assert_eq!(understand("latest rust release").intent, SearchIntent::News);
         assert_eq!(understand("오늘 속보").intent, SearchIntent::News);
+    }
+
+    #[test]
+    fn intent_confidence_separates_explicit_signals_from_weak_hints() {
+        for (text, confidence) in [
+            ("rust async runtime", 0),
+            ("latest rust release", 1),
+            ("price of bitcoin?", 1),
+            ("breaking waves", 3),
+            ("what is gravity", 3),
+            ("コンパイルエラー", 2),
+            ("example.com", 2),
+        ] {
+            let u = understand(text);
+            assert_eq!(u.intent_confidence, confidence, "{text}");
+            assert_eq!(u.has_strong_intent(), confidence >= 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn cjk_code_needs_a_programming_context() {
+        for text in [
+            "遺伝コード",
+            "郵便コード",
+            "郵便コード例",
+            "バーコード",
+            "バーコード生成",
+            "電源コード",
+            "QRコード",
+            "QRコード例",
+            "コードレス掃除機",
+            "ギター コード",
+            "SWIFTコード",
+            "pokemon go 招待コード",
+            "世界レコード",
+            "우편 코드",
+            "바코드",
+            "바코드 예제",
+            "유전 코드",
+        ] {
+            let u = understand(text);
+            assert_eq!(u.intent, SearchIntent::Informational, "{text}");
+            assert_eq!(u.intent_confidence, 0, "{text}");
+        }
+        for text in [
+            "コンパイルエラー",
+            "ソースコード",
+            "ソース コード",
+            "コード例",
+            "コードの書き方",
+            "エラーコード",
+            "pythonコード",
+            "c++ コード",
+            "소스 코드",
+            "코드리뷰",
+            "rust 코드",
+        ] {
+            let u = understand(text);
+            assert_eq!(u.intent, SearchIntent::CodeTechnical, "{text}");
+            assert!(u.has_strong_intent(), "{text}");
+        }
+    }
+
+    #[test]
+    fn understanding_round_trips_and_accepts_records_without_confidence() {
+        let u = understand("rust 2026 release news");
+        let mut value = serde_json::to_value(&u).unwrap();
+        assert_eq!(value["intent"], "news");
+        assert_eq!(value["freshness"]["year"], 2026);
+        assert_eq!(
+            serde_json::from_value::<QueryUnderstanding>(value.clone()).unwrap(),
+            u
+        );
+        value.as_object_mut().unwrap().remove("intent_confidence");
+        let old: QueryUnderstanding = serde_json::from_value(value).unwrap();
+        assert_eq!(old.intent_confidence, 0);
     }
 
     #[test]

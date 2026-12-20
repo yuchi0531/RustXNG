@@ -57,7 +57,7 @@ two-sided exact sign test on per-query MRR differences against `existing`.
 
 ```sh
 cd /tmp/rxng/wt-ranking
-export CARGO_TARGET_DIR=/home/sahen/File/Prog/searxng-rust/target
+export CARGO_TARGET_DIR=/home/user/File/Prog/searxng-rust/target
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=8
 cargo build --offline --locked --example fusion_lab
 
@@ -66,12 +66,12 @@ cargo build --offline --locked --example fusion_lab
     --out bench/local-retrieval/fusion-lab/reproducible.json
 
 # local-only extension (needs the gitignored commercial dumps)
-./target/debug/examples/fusion_lab --repo /home/sahen/File/Prog/searxng-rust \
+./target/debug/examples/fusion_lab --repo /home/user/File/Prog/searxng-rust \
     --dataset providers,providers4 --out bench/local-retrieval/fusion-lab/providers-local-only.json
 
 # sensitivity / ablation
-./target/debug/examples/fusion_lab --repo /home/sahen/File/Prog/searxng-rust --dataset providers --rrf-k 10 --out bench/local-retrieval/fusion-lab/sensitivity-rrf-k10.json
-./target/debug/examples/fusion_lab --repo /home/sahen/File/Prog/searxng-rust --dataset providers --relevance-weight 0 --authority-weight 0 --out bench/local-retrieval/fusion-lab/ablation-position-only.json
+./target/debug/examples/fusion_lab --repo /home/user/File/Prog/searxng-rust --dataset providers --rrf-k 10 --out bench/local-retrieval/fusion-lab/sensitivity-rrf-k10.json
+./target/debug/examples/fusion_lab --repo /home/user/File/Prog/searxng-rust --dataset providers --relevance-weight 0 --authority-weight 0 --out bench/local-retrieval/fusion-lab/ablation-position-only.json
 ```
 
 `--repo` reads fixtures from another checkout without copying them, which keeps

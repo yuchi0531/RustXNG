@@ -2,12 +2,12 @@
   "autocomplete": "duckduckgo",
   "brand": {
     "CONTACT_URL": "",
-    "DOCS_URL": "https://github.com/sahenjp/RustXNG/tree/main/docs",
+    "DOCS_URL": "https://github.com/RustXNG/RustXNG/tree/main/docs",
     "DONATION_URL": "",
     "GIT_BRANCH": "main",
-    "GIT_URL": "https://github.com/sahenjp/RustXNG",
-    "ISSUE_URL": "https://github.com/sahenjp/RustXNG/issues",
-    "NEW_ISSUE_URL": "https://github.com/sahenjp/RustXNG/issues/new/choose",
+    "GIT_URL": "https://github.com/RustXNG/RustXNG",
+    "ISSUE_URL": "https://github.com/RustXNG/RustXNG/issues",
+    "NEW_ISSUE_URL": "https://github.com/RustXNG/RustXNG/issues/new/choose",
     "PRIVACYPOLICY_URL": ""
   },
   "categories": [

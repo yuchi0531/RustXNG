@@ -6,9 +6,9 @@ use scraper::{ElementRef, Html, Selector};
 use super::{EngineError, EngineItem};
 use crate::results::{Priority, SearchResult, Template};
 
-/// Parse a document.
+/// Parse a document; one nested too deeply to parse safely reads as empty.
 pub fn parse_html(body: &str) -> Html {
-    Html::parse_document(body)
+    crate::content::parse_html(body).unwrap_or_else(|_| Html::parse_document(""))
 }
 
 /// Compile a CSS selector, mapping a bad selector to an engine error.
@@ -174,8 +174,8 @@ pub fn decode_entities(value: &str) -> String {
             (">", 4)
         } else if tail.starts_with("&quot;") {
             ("\"", 6)
-        } else if tail.starts_with("&#39;") || tail.starts_with("&apos;") {
-            ("'", 5)
+        } else if tail.starts_with("&apos;") {
+            ("'", 6)
         } else if tail.starts_with("&nbsp;") {
             (" ", 6)
         } else {
@@ -740,7 +740,7 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, EngineError> {
 /// by `quick-xml`. Any other name (`&nbsp;`, `&hellip;`, ...) falls back to
 /// `decode_entities`, which decodes the HTML entities it knows and keeps the
 /// rest literal.
-fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
+pub(crate) fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> String {
     if let Ok(Some(character)) = reference.resolve_char_ref() {
         return character.to_string();
     }
@@ -761,6 +761,33 @@ pub fn unwrap_url_parameter(link: &str) -> String {
         Ok(decoded) => decoded.to_string(),
         Err(_) => link.to_string(),
     }
+}
+
+/// Case-sensitive `http://` / `https://` prefix check, as upstream engines do.
+pub fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Upstream's `humanize_bytes` (base 1024, two decimals).
+pub fn humanize_bytes(mut size: f64) -> String {
+    const SUFFIX: [&str; 5] = ["B ", "KB", "MB", "GB", "TB"];
+    let mut position = 0usize;
+    while size > 1024.0 && position < SUFFIX.len() - 1 {
+        position += 1;
+        size /= 1024.0;
+    }
+    format!("{size:.2} {}", SUFFIX[position])
+}
+
+/// Lowercase hex encoding of `bytes`.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1058,5 +1085,45 @@ mod tests {
         assert_eq!(yen(0), "￥0");
         assert_eq!(yen(-1480), "-￥1,480");
         assert_eq!(yen(i64::MIN), "-￥9,223,372,036,854,775,808");
+    }
+
+    #[test]
+    fn is_http_url_accepts_only_lowercase_http_schemes() {
+        assert!(super::is_http_url("http://example.com"));
+        assert!(super::is_http_url("https://example.com/a"));
+        assert!(!super::is_http_url("HTTPS://example.com"));
+        assert!(!super::is_http_url(" https://example.com"));
+        assert!(!super::is_http_url("ftp://example.com"));
+        assert!(!super::is_http_url("//example.com"));
+        assert!(!super::is_http_url(""));
+    }
+
+    #[test]
+    fn humanize_bytes_matches_upstream_format() {
+        assert_eq!(super::humanize_bytes(0.0), "0.00 B ");
+        assert_eq!(super::humanize_bytes(1024.0), "1024.00 B ");
+        assert_eq!(super::humanize_bytes(1572864.0), "1.50 MB");
+        assert_eq!(super::humanize_bytes(1024f64.powi(4) * 2.0), "2.00 TB");
+        assert_eq!(super::humanize_bytes(1024f64.powi(6)), "1048576.00 TB");
+    }
+
+    #[test]
+    fn hex_encode_is_lowercase_and_zero_padded() {
+        assert_eq!(super::hex_encode(&[]), "");
+        assert_eq!(super::hex_encode(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+        let expected: String = (0u8..=255).map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            super::hex_encode(&(0u8..=255).collect::<Vec<_>>()),
+            expected
+        );
+    }
+
+    #[test]
+    fn quoted_entities_consume_the_complete_reference() {
+        use super::decode_entities;
+
+        assert_eq!(decode_entities("&apos;x"), "'x");
+        assert_eq!(decode_entities("&quot;x"), "\"x");
+        assert_eq!(decode_entities("&#39;x"), "'x");
     }
 }

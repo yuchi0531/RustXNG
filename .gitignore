@@ -22,3 +22,7 @@ bench/content-ollama.json
 # Full benchmark observations are kept as compressed evidence.
 /bench/results/**/observations.jsonl
 /dist
+/site/node_modules
+/site/dist
+/site/.astro
+/site/.wrangler

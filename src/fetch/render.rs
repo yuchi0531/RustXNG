@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::AcceptLanguage;
 use super::direct::{MAX_BODY_BYTES, is_fetchable};
+use crate::network::{CappedReadError, read_capped_body};
 
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REQUESTS: usize = 64;
@@ -92,7 +93,8 @@ async fn run(
         max_bytes,
     } = job;
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let mut child = tokio::process::Command::new(&command[0])
+    let mut process = tokio::process::Command::new(&command[0]);
+    let mut child = super::pdf::safe_child_env(&mut process)
         .args(&command[1..])
         .env("TMPDIR", directory.path())
         .env("TEMP", directory.path())
@@ -254,13 +256,14 @@ async fn resource(
         })
         .collect();
     let limit = MAX_BODY_BYTES.min(remaining);
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if chunk.len() > limit - body.len() {
-            return Err("page rendering exceeds its decoded resource byte limit".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_capped_body(&mut response, limit)
+        .await
+        .map_err(|error| match error {
+            CappedReadError::Transport(error) => error.to_string(),
+            CappedReadError::TooLarge => {
+                "page rendering exceeds its decoded resource byte limit".to_string()
+            }
+        })?;
     Ok((status, headers, body))
 }
 

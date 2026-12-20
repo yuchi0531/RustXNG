@@ -38,11 +38,14 @@ SearXNG のパラメータと衝突しない名前で、LLM のツール呼び�
 | `exclude_domains=a.com` | 指定ドメインの結果を落とす | 絞り込み |
 | `include_raw_content=1` | 上位 `search.raw_content_limit` 件（既定 5）のページ本文を取得して `raw_content` フィールドに入れる | `search.raw_content_chars` 文字/件まで（既定 8,000、変更可能）。打切り時は `…` と `raw_content_truncated` を追加 |
 | `accept_language=ko-KR,ko;q=0.9,en;q=0.8` | `include_raw_content` で取得するページの言語優先度を明示する | 指定を `Accept-Language` として送信し、言語ごとに本文キャッシュを分離。検索結果の言語指定とは独立 |
+| `explain=1` | 順位の根拠を返す（`1` / `true` / `yes` / `on`、JSON のみ） | 各結果に `score_breakdown`、応答に `query_understanding` を追加。順位と既定の JSON は変わらない |
 | `strategy=staged` | エンジンを少数の段に分けて開始し、`search.staged_min_results` 件で打ち切る（既定は並列） | 応答時間は短縮、返る件数は減る |
 
 **ランキングの差分（`search.relevance_weight`）**: 一般（マルチエンジン）検索では、URLとタイトルのクエリ語一致度でスコアを補正します（既定4.0）。単一エンジン指定ではこの補正をせず、取得元の並びを維持します。`relevance_weight = 0`でこの補正を無効化できますが、検索先・統合・フィルタの違いがあるため、SearXNGの結果順全体が同一になる保証ではありません。
 
 **追加のランキング項（`search.consensus_weight` / `search.text_match_weight`）**: 複数エンジンが同じ URL を返したときの一致ボーナス（既定 0.5）と、タイトル・スニペットだけを見るクエリ語一致（既定 0.1）を、既存の位置融合に加算します。どちらも 0 で無効、単一エンジン指定では適用しません。`search.dedup_fuzzy`（既定 true）は AMP・モバイル版・印刷版の URL と、同一ホスト・同一タイトル・ほぼ同一本文の結果を 1 件に統合します。既定値の根拠と未測定事項は [RANKING-QUALITY.md](RANKING-QUALITY.md) に書いています。
+
+**サイトの分散（`search.max_results_per_domain`）**: 一般検索では、同じサイトの 4 件目以降（既定 3）を、ほかのサイトの後ろへ順位を保ったまま回します。結果は捨てませんが、`max_results` は並べ替えた後に適用します。サイト名やドメインを指すクエリの対象サイトと、検索元・カテゴリ・`include_domains` を指定した検索には適用しません。0 で無効です。
 
 応答自体の検証も行います。パースは通るが内容が明らかに架空・プレースホルダ・クエリと無関係な応答（上流 issue #6358 の「静かなゴミ混入」）は、結果に混ぜずにエンジンをサスペンドし、`unresponsive_engines` に `Suspicious response` として出します。
 
@@ -75,7 +78,7 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 `/healthz` はプロセスの応答だけを返します。`/readyz` は構成された検索元の数（`engines`）とローカル索引の有無（`local_index`）を JSON で返し、どちらも無い構成では 503 になります。外部プロバイダーへは問い合わせないため、200 は「手元に検索手段がある」ことを示すだけで、上流の可用性は保証しません。
 
 ```json
-{"ready": true, "engines": 34, "local_index": true, "reasons": []}
+{"ready": true, "engines": 35, "local_index": true, "reasons": []}
 ```
 
 機械可読な API 仕様は [openapi.yaml](openapi.yaml) にあります（`tools/test_openapi.py` がコードとの不一致を検出します）。
@@ -84,20 +87,22 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 | 領域 | 差分 |
 | :--- | :--- |
-| **エンジンの網羅率** | 移植時の記録では上流352エントリ/226型の型対応を報告。**現行の同梱設定は286エントリ中35件が既定有効**。型の存在は実際の動作・許諾・結果一致を保証しない。内訳は [COVERAGE.md](COVERAGE.md) と [PROVIDERS.md](PROVIDERS.md) |
+| **エンジンの網羅率** | **現行の同梱設定は192エントリ中38件が既定有効**。型の存在は実際の動作・許諾・結果一致を保証しない。内訳は [COVERAGE.md](COVERAGE.md) と [PROVIDERS.md](PROVIDERS.md) |
 | **UI** | 単一テーマ（simple 相当）のみ。上流のテンプレート・テーマ資産とマークアップは非互換 |
 | **i18n** | ロケール一覧は 57（上流は 60）。UI の翻訳カタログは未提供（単一テンプレート） |
 | **`/stats`** | 表示形式が上流と異なる（HTML の内容・`/stats/errors` の形） |
-| **サブシステム** | プラグイン 11 / 上流 12、favicon は上流の resolver 方式ではない |
+| **サブシステム** | プラグイン 8 / 上流 12、favicon プロキシは未提供 |
 | **キャッシュ** | メモリ内（TTL + LRU）と Valkey / Redis の両方に対応 |
 | **botdetection** | 信頼プロキシの XFF 解決、IP 制限のスライディング窓、リンクトークン、429 応答 |
-| **DB 直結エンジン** | 11 種すべて実装済み（db-engines フィーチャー、既定で有効） |
+| **DB 直結エンジン** | PostgreSQL、MySQL、MariaDB、SQLite、MongoDB、Valkey はオプションの `db-engines` で利用可能。接続先の設定が必要 |
+
+未検証・未稼働のスクレイパーおよび接続不能な既定無効エントリを段階的に整理したため、旧版の独自設定で削除済みエンジンを指定している場合は取り除く必要があります。
 
 ## 検証の方法
 
 - 構文・統合ロジック・JSON/CSV の形: `cargo test --locked --all-targets`。テスト数は変更により変わるため、現行CIの結果を確認してください。
 - 上流との実測比較（速度・結果一致度）: [BENCHMARK.md](BENCHMARK.md) と `bench/compare.py`
-- エンジン網羅率: `python3 tools/coverage.py /path/to/searxng`
+- 現在の有効件数・監査状況: `python3 tools/provider_inventory.py`（`docs/providers.csv` を更新）
 - リクエストボディ: 64 KiB を超える POST（`/search`、`/preferences`）は 413 で拒否します（axum 既定の 2 MiB より厳しくしています）。`format=json` を指定していれば、ボディ超過やクエリ文字列の不正（例: `pageno=abc`）も `{"error": ...}` の JSON で返します。
 - 本文抽出: `cargo test --locked --test extraction`。`tests/fixtures/extraction/` の 30 ページ（すべて合成 HTML）と `manifest.json` が、各ページで残すべき文字列・残してはいけない文字列（ナビ、フッター、非表示要素）・最小文字数を宣言します。ネットワークは使いません。
 

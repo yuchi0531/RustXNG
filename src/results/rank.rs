@@ -7,29 +7,73 @@
 
 use std::collections::HashMap;
 
-use super::{RankingOptions, SearchResult, domain_matches, host_of};
-use crate::query::{Freshness, QueryUnderstanding, RankingHints, contains_concept, query_language};
+use super::{RankingOptions, SearchResult, content_host, domain_matches, host_of};
+use crate::query::{
+    Freshness, QueryUnderstanding, RankingHints, SearchIntent, contains_concept, query_language,
+};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use rmcp::schemars::{self, JsonSchema};
+use serde::{Deserialize, Serialize};
 
-/// Lowercase query terms (latin words of 3+, plus CJK bigrams) used by
-/// [`relevance`].
+/// Lowercase query terms (latin words of 3+ plus common 2-char tech tokens,
+/// and CJK bigrams split at whitespace, punctuation, and script boundaries).
 pub fn query_terms(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
-    let mut terms: Vec<String> = lower
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 3)
-        .map(str::to_string)
-        .collect();
-    let cjk: Vec<char> = lower
-        .chars()
-        .filter(|character| !character.is_ascii() && character.is_alphanumeric())
-        .collect();
-    for window in cjk.windows(2) {
-        terms.push(window.iter().collect());
+    let mut terms: Vec<String> = Vec::new();
+    for word in lower.split(|character: char| !character.is_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        let is_short_tech = word.is_ascii()
+            && matches!(
+                word,
+                "go" | "js" | "ts" | "jr" | "ai" | "ml" | "db" | "ui" | "os"
+            );
+        if word.chars().count() >= 3 || is_short_tech {
+            terms.push(word.to_string());
+        }
+        // Keep CJK bigrams within each non-ASCII run so spaces, punctuation,
+        // and Latin tokens never produce cross-boundary phantom bigrams.
+        let mut cjk_run: Vec<char> = Vec::new();
+        for ch in word.chars() {
+            if !ch.is_ascii() && ch.is_alphanumeric() {
+                cjk_run.push(ch);
+            } else {
+                for window in cjk_run.windows(2) {
+                    terms.push(window.iter().collect());
+                }
+                cjk_run.clear();
+            }
+        }
+        for window in cjk_run.windows(2) {
+            terms.push(window.iter().collect());
+        }
     }
     terms.sort();
     terms.dedup();
     terms
+}
+
+/// Match 2-char ASCII tech terms (and "git" away from "github") at token boundaries.
+fn matches_term(text: &str, term: &str) -> bool {
+    if term.is_ascii() && (term.len() == 2 || term == "git") {
+        if term == "git" {
+            return contains_concept(text, "git")
+                || (text.contains("git") && !text.contains("github"));
+        }
+        contains_concept(text, term)
+    } else {
+        text.contains(term)
+    }
+}
+
+fn is_pricing_query(lower: &str) -> bool {
+    const PRICING_JA: &[&str] = &["料金", "価格", "値段", "費用", "プラン"];
+    const PRICING_EN: &[&str] = &["pricing", "price", "prices", "cost", "costs", "billing"];
+    PRICING_JA.iter().any(|word| lower.contains(word))
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| PRICING_EN.contains(&word))
 }
 
 /// How many of the query terms appear in the URL + title (0.0 ..= 1.0).
@@ -62,7 +106,7 @@ pub(crate) fn relevance(url: &str, title: &str, content: &str, terms: &[String])
     let heading = format!("{decoded_url} {}", title.to_lowercase());
     let heading_hits = terms
         .iter()
-        .filter(|term| heading.contains(term.as_str()))
+        .filter(|term| matches_term(&heading, term.as_str()))
         .count();
     let heading_coverage = heading_hits as f64 / terms.len() as f64;
     // The snippet is what the agent actually reads. A page whose text talks
@@ -71,28 +115,103 @@ pub(crate) fn relevance(url: &str, title: &str, content: &str, terms: &[String])
     let body: String = content.chars().take(600).collect::<String>().to_lowercase();
     let body_hits = terms
         .iter()
-        .filter(|term| body.contains(term.as_str()))
+        .filter(|term| matches_term(&body, term.as_str()))
         .count();
     let body_coverage = body_hits as f64 / terms.len() as f64;
+    // Bridge Japanese pricing queries ("料金"/"価格") to English URLs/titles (/pricing, /plans).
+    let pricing_bonus = if terms
+        .iter()
+        .any(|t| matches!(t.as_str(), "料金" | "価格" | "pricing" | "price"))
+        && (decoded_url.contains("/pricing")
+            || decoded_url.contains("/plans")
+            || decoded_url.contains("/price")
+            || heading.contains("料金")
+            || heading.contains("価格"))
+    {
+        0.15
+    } else {
+        0.0
+    };
+    // Do not award depth credit to pages matching zero query terms.
+    let depth_bonus = if heading_hits == 0 && body_hits == 0 {
+        0.0
+    } else {
+        depth_bonus
+    };
     // An identifier in the query (rfc 9110, oauth 6749, python 3.12) is the most
     // discriminating token there is: when the URL carries it, the page really is
     // the one being asked for.
     let id_bonus = if terms
         .iter()
-        .filter(|term| term.chars().any(|c| c.is_ascii_digit()) && term.len() >= 3)
+        .filter(|term| term.chars().any(|c| c.is_ascii_digit()) && term.chars().count() >= 3)
         .any(|term| decoded_url.contains(term.as_str()))
     {
         0.25
     } else {
         0.0
     };
-    (0.62 * heading_coverage + 0.30 * body_coverage + depth_bonus + id_bonus).min(1.0)
+    let raw =
+        (0.62 * heading_coverage + 0.30 * body_coverage + depth_bonus + id_bonus + pricing_bonus)
+            .min(1.0);
+    // In mixed-script queries (e.g. CJK boilerplate + Latin product name), a page
+    // matching zero Latin terms is almost always a generic stop-word hit.
+    let ascii_terms: Vec<&String> = terms.iter().filter(|t| t.is_ascii()).collect();
+    let has_non_ascii = terms.len() > ascii_terms.len();
+    let mixed_script_miss = has_non_ascii
+        && !ascii_terms.is_empty()
+        && ascii_terms
+            .iter()
+            .all(|t| !matches_term(&heading, t.as_str()) && !matches_term(&body, t.as_str()));
+    if mixed_script_miss { raw * 0.15 } else { raw }
 }
 
 /// Relevance of one result to the query terms, for callers outside this
 /// module (the site-scoped second pass picks a site's best page with this).
 pub fn relevance_score(result: &SearchResult, terms: &[String]) -> f64 {
     relevance(&result.url, &result.title, &result.content, terms)
+}
+
+/// Drop MDN-only results whose URL, title, and snippet match no content terms
+/// (or no ASCII terms in a mixed-script query).
+pub(super) fn is_unmatched_mdn_result(result: &SearchResult, terms: &[String]) -> bool {
+    if result.engines.len() != 1 || !result.engines[0].eq_ignore_ascii_case("mdn") {
+        return false;
+    }
+    let content_terms: Vec<&str> = terms
+        .iter()
+        .map(String::as_str)
+        .filter(|term| *term != "mdn")
+        .collect();
+    if content_terms.is_empty() {
+        return false;
+    }
+    let decoded_url = percent_encoding::percent_decode_str(&result.url)
+        .decode_utf8_lossy()
+        .to_lowercase();
+    let heading = format!("{decoded_url} {}", result.title.to_lowercase());
+    let body: String = result
+        .content
+        .chars()
+        .take(600)
+        .collect::<String>()
+        .to_lowercase();
+    let matches_any = content_terms
+        .iter()
+        .any(|term| heading.contains(term) || body.contains(term));
+    if !matches_any {
+        return true;
+    }
+    let ascii_terms: Vec<&str> = content_terms
+        .iter()
+        .copied()
+        .filter(|term| term.is_ascii())
+        .collect();
+    let has_non_ascii = content_terms.len() > ascii_terms.len();
+    has_non_ascii
+        && !ascii_terms.is_empty()
+        && ascii_terms
+            .iter()
+            .all(|term| !heading.contains(term) && !body.contains(term))
 }
 
 /// Prepared once per result set. Explicit years do not imply a preference
@@ -127,8 +246,12 @@ fn text_match(title: &str, content: &str, terms: &[String], signals: &RankingSig
     let title = title.to_lowercase();
     let snippet: String = content.chars().take(600).collect::<String>().to_lowercase();
     let coverage = |term: &str| {
-        let heading = if title.contains(term) { 0.7 } else { 0.0 };
-        let body = if snippet.contains(term) { 0.3 } else { 0.0 };
+        let heading = if matches_term(&title, term) { 0.7 } else { 0.0 };
+        let body = if matches_term(&snippet, term) {
+            0.3
+        } else {
+            0.0
+        };
         heading + body
     };
     let base = terms.iter().map(|term| coverage(term)).sum::<f64>() / terms.len().max(1) as f64;
@@ -250,17 +373,36 @@ fn spam_penalty(result: &SearchResult) -> f64 {
 
 /// Weighted contributions before duplicate consolidation. The page factor
 /// discounts the first six terms, including adjustments to text coverage.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ScoreBreakdown {
+    /// Engine weights fused with the result's position in each engine.
     pub position: f64,
+    /// Query-term coverage of the URL, title and snippet.
     pub relevance: f64,
+    /// Agreement between independent engines.
     pub agreement: f64,
+    /// Query-term, concept and question coverage of the title and snippet.
     pub text_match: f64,
+    /// Recency bonus, scaled by `text_match`.
     pub freshness: f64,
+    /// Subtracted for repeated-word stuffing.
     pub spam_penalty: f64,
+    /// Multiplier for deeper result pages; 1 on the first page.
     pub page_factor: f64,
+    /// Canonical-site lift, negative for mirrors.
     pub authority: f64,
+    /// Page-language adjustment.
     pub language: f64,
+    /// Semantic re-ranking contribution; omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub embedding: f64,
+    /// Lift from the site-scoped second pass; omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub site_promotion: f64,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 impl ScoreBreakdown {
@@ -270,6 +412,8 @@ impl ScoreBreakdown {
             * self.page_factor
             + self.authority
             + self.language
+            + self.embedding
+            + self.site_promotion
     }
 }
 
@@ -283,9 +427,20 @@ pub(super) fn score_candidate(
     now: DateTime<Utc>,
 ) -> (f64, ScoreBreakdown) {
     let rel = relevance_score(result, terms);
+    let bounded = |weight: f64| {
+        if (0.0..=1000.0).contains(&weight) {
+            weight
+        } else {
+            0.0
+        }
+    };
+    let relevance = bounded(options.relevance);
+    let consensus_weight = bounded(options.consensus);
+    let text_weight = bounded(options.text_match);
+    let authority_weight = bounded(options.authority);
     let mut score = ScoreBreakdown {
-        position,
-        relevance: options.relevance * rel,
+        position: if position.is_finite() { position } else { 0.0 },
+        relevance: relevance * rel,
         agreement: 0.0,
         text_match: 0.0,
         freshness: 0.0,
@@ -293,21 +448,22 @@ pub(super) fn score_candidate(
         page_factor: 0.5f64.powf(f64::from(result.deep_page)),
         authority: 0.0,
         language: 0.0,
+        embedding: 0.0,
+        site_promotion: 0.0,
     };
-    if options.consensus > 0.0 {
+    if consensus_weight > 0.0 {
         score.agreement =
-            options.consensus * consensus(result.engines.len()) * normalized_rrf(&result.positions);
+            consensus_weight * consensus(result.engines.len()) * normalized_rrf(&result.positions);
     }
-    if options.text_match > 0.0 {
-        score.text_match =
-            options.text_match * text_match(&result.title, &result.content, terms, signals);
+    if text_weight > 0.0 {
+        score.text_match = text_weight * text_match(&result.title, &result.content, terms, signals);
         let recency_weight = if signals.recent { 1.0 } else { 0.5 };
         score.freshness =
             recency_weight * score.text_match * freshness(result.published_date.as_deref(), now);
-        score.spam_penalty = options.text_match * spam_penalty(result);
+        score.spam_penalty = text_weight * spam_penalty(result);
     }
-    if options.authority > 0.0 {
-        score.authority = options.authority * (authority(query, &result.url) - 0.5);
+    if authority_weight > 0.0 {
+        score.authority = authority_weight * (authority(query, &result.url) - 0.5);
     }
     let adjustment = page_language_adjustment(query, &result.url);
     let language = wikipedia_language_penalty(query, &result.url)
@@ -316,7 +472,7 @@ pub(super) fn score_candidate(
         } else {
             adjustment
         };
-    score.language = options.relevance * language;
+    score.language = relevance * language;
     (rel, score)
 }
 
@@ -491,6 +647,75 @@ const AUTHORITIES: &[Authority] = &[
         canonical: &["cloud.google.com"],
     },
     Authority {
+        names: &["azure"],
+        canonical: &["learn.microsoft.com", "azure.microsoft.com"],
+    },
+    Authority {
+        names: &["openai"],
+        canonical: &["openai.com", "platform.openai.com"],
+    },
+    Authority {
+        names: &["anthropic", "claude"],
+        canonical: &[
+            "anthropic.com",
+            "claude.com",
+            "docs.anthropic.com",
+            "docs.claude.com",
+        ],
+    },
+    Authority {
+        names: &["cloudflare"],
+        canonical: &["cloudflare.com", "developers.cloudflare.com"],
+    },
+    // Require doc-specific phrases so repository queries keep github.com neutral.
+    Authority {
+        names: &[
+            "github actions",
+            "github docs",
+            "github workflow",
+            "github pages",
+            "github packages",
+            "github copilot",
+        ],
+        canonical: &["docs.github.com"],
+    },
+    Authority {
+        names: &["gitlab"],
+        canonical: &["docs.gitlab.com", "gitlab.com"],
+    },
+    Authority {
+        names: &["stripe"],
+        canonical: &["stripe.com", "docs.stripe.com"],
+    },
+    Authority {
+        names: &["vercel"],
+        canonical: &["vercel.com"],
+    },
+    Authority {
+        names: &["supabase"],
+        canonical: &["supabase.com"],
+    },
+    Authority {
+        names: &["netlify"],
+        canonical: &["netlify.com", "docs.netlify.com"],
+    },
+    Authority {
+        names: &["datadog"],
+        canonical: &["datadoghq.com", "docs.datadoghq.com"],
+    },
+    Authority {
+        names: &["sentry"],
+        canonical: &["sentry.io", "docs.sentry.io"],
+    },
+    Authority {
+        names: &["next.js", "nextjs"],
+        canonical: &["nextjs.org"],
+    },
+    Authority {
+        names: &["deno"],
+        canonical: &["deno.com", "docs.deno.com", "deno.land"],
+    },
+    Authority {
         names: &["cppreference"],
         canonical: &["en.cppreference.com", "cppreference.com"],
     },
@@ -551,8 +776,10 @@ pub(crate) fn wikipedia_language_penalty(query: &str, url: &str) -> f64 {
     let Some(subdomain) = host.strip_suffix(".wikipedia.org") else {
         return 0.0;
     };
+    // Strip the mobile marker so `en.m.wikipedia.org` is still language-checked.
+    let subdomain = subdomain.strip_suffix(".m").unwrap_or(subdomain);
     if subdomain.contains('.') {
-        return 0.0; // e.g. zh-min-nan.wikipedia.org counts as its own lang
+        return 0.0;
     }
     let matches = match query_language(query) {
         "ja" => matches!(subdomain, "ja"),
@@ -564,8 +791,9 @@ pub(crate) fn wikipedia_language_penalty(query: &str, url: &str) -> f64 {
 
 /// Language codes that documentation sites put in their URLs.
 const PAGE_LANGUAGES: &[&str] = &[
-    "ar", "cs", "de", "en", "es", "fa", "fr", "he", "hu", "id", "it", "ja", "ko", "nl", "pl", "pt",
-    "ru", "sv", "th", "tr", "uk", "vi", "zh",
+    "ar", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "et", "fa", "fi", "fr", "he", "hi",
+    "hr", "hu", "id", "it", "ja", "ko", "lt", "lv", "ms", "nb", "nl", "no", "pl", "pt", "ro", "ru",
+    "sk", "sl", "sr", "sv", "ta", "th", "tr", "uk", "ur", "vi", "zh",
 ];
 
 /// The language a URL marks its page as being in, if any: a leading path
@@ -590,6 +818,10 @@ pub fn page_language(url: &str) -> Option<&'static str> {
         {
             return None;
         }
+        // GitHub and similar doc sites use /cn/ for Simplified Chinese.
+        if language == "cn" {
+            return Some("zh");
+        }
         PAGE_LANGUAGES
             .iter()
             .find(|known| **known == language)
@@ -609,8 +841,10 @@ pub fn page_language(url: &str) -> Option<&'static str> {
     }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() >= 3 {
-        // "id." and "it." are more often services than languages.
-        if let Some(found) = code(labels[0]).filter(|code| !matches!(*code, "id" | "it")) {
+        // Skip short ambiguous subdomains that commonly identify services rather than locales.
+        if let Some(found) =
+            code(labels[0]).filter(|code| !matches!(*code, "hi" | "id" | "it" | "no"))
+        {
             return Some(found);
         }
     }
@@ -659,57 +893,86 @@ fn canonical_matches(host: &str, domain: &str) -> bool {
 /// site-scoped second pass when the site's own page did not surface.
 pub fn canonical_host_for_query(query: &str) -> Option<&'static str> {
     let lower = query.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|character: char| {
-            !character.is_alphanumeric() && character != '.' && character != '-'
-        })
-        .collect();
-    for authority in AUTHORITIES {
-        let named = authority.names.iter().any(|name| {
-            words.iter().any(|word| word == name)
-                || (name.chars().count() >= 6 && lower.contains(name))
-        });
-        if named {
-            // Prefer the most specific canonical host (the documentation one).
-            return authority
-                .canonical
-                .iter()
-                .max_by_key(|domain| domain.split('.').count())
-                .copied();
-        }
-    }
-    None
+    let (_, preferred) = named_canonical(&lower)?;
+    Some(preferred)
 }
 
-/// Pick the canonical host this query is really asking for.
-///
-/// A site can name several hosts, and the right one depends on the wording:
-/// "docker hub" wants hub.docker.com while "docker run reference" wants
-/// docs.docker.com. Score each host by how many of its distinctive labels
-/// appear in the query, then prefer the more specific host on a tie.
-fn best_canonical_for(query: &str, host: &str, authority: &Authority) -> Option<bool> {
-    let words: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect();
-    let score = |domain: &str| -> (usize, usize) {
-        let labels: Vec<&str> = domain.split('.').collect();
-        let distinctive = labels[..labels.len().saturating_sub(2)]
+fn split_authority_words(lower: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for chunk in lower.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-') {
+        if chunk.is_empty() {
+            continue;
+        }
+        words.push(chunk);
+        // Also split at ASCII/non-ASCII boundaries so "react公式" matches "react".
+        let mut start = 0;
+        let mut prev_ascii = chunk.chars().next().is_some_and(|c| c.is_ascii());
+        for (idx, ch) in chunk.char_indices() {
+            let is_ascii = ch.is_ascii();
+            if idx > start && is_ascii != prev_ascii {
+                words.push(&chunk[start..idx]);
+                start = idx;
+                prev_ascii = is_ascii;
+            }
+        }
+        if start > 0 && start < chunk.len() {
+            words.push(&chunk[start..]);
+        }
+    }
+    words
+}
+
+fn named_canonical(lower: &str) -> Option<(&'static Authority, &'static str)> {
+    let words = split_authority_words(lower);
+    let mut matched: Option<(&Authority, usize)> = None;
+    for authority in AUTHORITIES {
+        // Short ASCII names require a whole word; CJK names (>=2 chars) and longer names match substrings.
+        let length = authority
+            .names
             .iter()
-            .filter(|label| words.iter().any(|word| word == *label))
-            .count();
-        (distinctive, labels.len())
-    };
-    let global = authority.canonical.iter().map(|d| score(d)).max()?;
-    let matching = authority
+            .filter(|name| {
+                words.contains(name)
+                    || (name.chars().count() >= 6 && lower.contains(*name))
+                    || (!name.is_ascii() && name.chars().count() >= 2 && lower.contains(*name))
+            })
+            .map(|name| name.chars().count())
+            .max();
+        if let Some(length) = length
+            && matched.is_none_or(|(_, best)| length > best)
+        {
+            matched = Some((authority, length));
+        }
+    }
+    let (authority, _) = matched?;
+    let pricing = is_pricing_query(lower);
+    let preferred = authority
         .canonical
         .iter()
-        .filter(|domain| canonical_matches(host, domain))
-        .map(|domain| score(domain))
-        .max()?;
-    Some(matching == global)
+        .copied()
+        .max_by_key(|domain| canonical_host_score(lower, domain, pricing))?;
+    Some((authority, preferred))
+}
+
+fn canonical_host_score(lower: &str, domain: &str, pricing: bool) -> (usize, usize, usize) {
+    let labels = domain.rsplit('.');
+    let count = labels.clone().count();
+    let matching = labels
+        .skip(2)
+        .filter(|label| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == *label)
+        })
+        .count();
+    // Pricing pages live on the main domain rather than docs./developers./platform. subdomains.
+    let pricing_pref = if pricing {
+        let sub = domain.split('.').next().unwrap_or("");
+        usize::from(!matches!(sub, "docs" | "doc" | "developers" | "platform"))
+    } else {
+        0
+    };
+    let depth_pref = if pricing { usize::MAX - count } else { count };
+    (matching, pricing_pref, depth_pref)
 }
 
 /// How authoritative a result is for this query, in 0.0 ..= 1.0.
@@ -723,52 +986,80 @@ pub(crate) fn authority(query: &str, url: &str) -> f64 {
         Some(host) => host,
         None => return 0.5,
     };
-    let words: Vec<&str> = lower
-        .split(|character: char| {
-            !character.is_alphanumeric() && character != '.' && character != '-'
-        })
-        .collect();
-    // Several sites can be named at once ("docker hub" also names "docker"), so
-    // take the most specific name that matched: the longer phrase wins.
-    let mut matched: Option<(&Authority, usize)> = None;
-    for authority in AUTHORITIES {
-        // A short name only matches a whole word ("git" must not match "github");
-        // a distinctive name may appear inside a compound ("postgresql").
-        let score = authority
-            .names
-            .iter()
-            .filter(|name| {
-                words.iter().any(|word| word == *name)
-                    || (name.chars().count() >= 6 && lower.contains(*name))
-            })
-            .map(|name| name.chars().count())
-            .max();
-        if let Some(score) = score {
-            if matched.is_none_or(|(_, best)| score > best) {
-                matched = Some((authority, score));
-            }
-        }
+    let is_mirror = || MIRRORS.iter().any(|domain| domain_matches(&host, domain));
+    let Some((authority, preferred)) = named_canonical(&lower) else {
+        return if is_mirror() { 0.2 } else { 0.5 };
+    };
+    if canonical_matches(&host, preferred) {
+        return 1.0;
     }
+    let pricing = is_pricing_query(&lower);
+    if let Some(score) = authority
+        .canonical
+        .iter()
+        .filter(|domain| canonical_matches(&host, domain))
+        .map(|domain| canonical_host_score(&lower, domain, pricing))
+        .max()
     {
-        let Some((authority, _)) = matched else {
-            if MIRRORS.iter().any(|mirror| domain_matches(&host, mirror)) {
-                return 0.2;
-            }
-            return 0.5;
+        return if score == canonical_host_score(&lower, preferred, pricing) {
+            1.0
+        } else {
+            0.85
         };
-        if let Some(best) = best_canonical_for(query, &host, authority) {
-            return if best { 1.0 } else { 0.85 };
-        }
-        if MIRRORS.iter().any(|mirror| domain_matches(&host, mirror)) {
-            return 0.0;
-        }
-        0.4
     }
+    if is_mirror() { 0.0 } else { 0.4 }
 }
 
-pub(crate) fn order_results(results: &[SearchResult]) -> Vec<SearchResult> {
-    let mut sorted: Vec<SearchResult> = results.to_vec();
-    sorted.sort_by(|a, b| {
+/// Moves results beyond `max_per_host` per site behind the rest, dropping none.
+///
+/// Both groups keep rank order. `0` disables the pass; results without a host
+/// and those on `exempt` (or its subdomains) are never deferred.
+pub fn diversify_by_host(
+    results: Vec<SearchResult>,
+    max_per_host: usize,
+    exempt: Option<&str>,
+) -> Vec<SearchResult> {
+    if max_per_host == 0 || results.len() <= max_per_host {
+        return results;
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::with_capacity(results.len());
+    let mut deferred = Vec::new();
+    for result in results {
+        let host = content_host(&result.url);
+        if host.is_empty() || exempt.is_some_and(|site| domain_matches(&host, site)) {
+            kept.push(result);
+            continue;
+        }
+        let count = counts.entry(host).or_insert(0);
+        *count += 1;
+        if *count <= max_per_host {
+            kept.push(result);
+        } else {
+            deferred.push(result);
+        }
+    }
+    kept.append(&mut deferred);
+    kept
+}
+
+/// Applies [`diversify_by_host`] unless the query asks for one specific site.
+pub(crate) fn diversify_for_query(
+    results: Vec<SearchResult>,
+    max_per_host: usize,
+    query: &str,
+    understanding: &QueryUnderstanding,
+) -> Vec<SearchResult> {
+    if understanding.intent == SearchIntent::Navigational {
+        return results;
+    }
+    diversify_by_host(results, max_per_host, canonical_host_for_query(query))
+}
+
+/// Sorts by score and groups same-category results the way the UI shows
+/// them, in place: `results` is reordered, never reallocated or cloned.
+pub(crate) fn order_results(results: &mut Vec<SearchResult>) {
+    results.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -781,10 +1072,10 @@ pub(crate) fn order_results(results: &[SearchResult]) -> Vec<SearchResult> {
     // memmove を伴い、SearchResult を直接動かすとエンジンが返す件数の2乗に
     // 比例するメモリ帯域を使う。usize の並べ替えなら同じ回数でも定数分の
     // 1/30 ほどで済み、最後に一度だけ実体を並べ替えられる。
-    let mut grouped: Vec<usize> = Vec::with_capacity(sorted.len());
+    let mut grouped: Vec<usize> = Vec::with_capacity(results.len());
     let mut positions: HashMap<String, GroupState> = HashMap::new();
 
-    for (sequence, result) in sorted.iter().enumerate() {
+    for (sequence, result) in results.iter().enumerate() {
         let category = format!(
             "{}:{}:{}",
             result.category,
@@ -824,12 +1115,13 @@ pub(crate) fn order_results(results: &[SearchResult]) -> Vec<SearchResult> {
         }
     }
 
-    // `grouped` は 0..sorted.len() の順列なので、各実体は一度だけ取り出せる。
-    let mut slots: Vec<Option<SearchResult>> = sorted.into_iter().map(Some).collect();
-    grouped
+    // `grouped` is a permutation of `0..results.len()`, so each entry moves once.
+    let mut slots: Vec<Option<SearchResult>> =
+        std::mem::take(results).into_iter().map(Some).collect();
+    *results = grouped
         .into_iter()
         .map(|index| slots[index].take().expect("each result is placed once"))
-        .collect()
+        .collect();
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1019,6 +1311,144 @@ mod tests {
         assert!(json.get("breakdown").is_none());
     }
 
+    fn urls(results: &[SearchResult]) -> Vec<&str> {
+        results.iter().map(|result| result.url.as_str()).collect()
+    }
+
+    fn pages(urls: &[&str]) -> Vec<SearchResult> {
+        urls.iter()
+            .map(|url| SearchResult::new(*url, "page"))
+            .collect()
+    }
+
+    #[test]
+    fn diversity_defers_excess_pages_in_rank_order_without_dropping_any() {
+        let ranked = [
+            "https://a.test/1",
+            "https://www.a.test/2",
+            "https://m.a.test/3",
+            "https://b.test/1",
+            "https://a.test/4",
+            "https://c.test/1",
+        ];
+        assert_eq!(
+            urls(&diversify_by_host(pages(&ranked), 2, None)),
+            [
+                "https://a.test/1",
+                "https://www.a.test/2",
+                "https://b.test/1",
+                "https://c.test/1",
+                "https://m.a.test/3",
+                "https://a.test/4",
+            ],
+            "www and mobile hosts share one allowance"
+        );
+        assert_eq!(
+            urls(&diversify_by_host(pages(&ranked), 1, None)),
+            [
+                "https://a.test/1",
+                "https://b.test/1",
+                "https://c.test/1",
+                "https://www.a.test/2",
+                "https://m.a.test/3",
+                "https://a.test/4",
+            ]
+        );
+    }
+
+    #[test]
+    fn diversity_leaves_the_order_alone_when_there_is_nothing_to_spread() {
+        let single = ["https://a.test/1", "https://a.test/2", "https://a.test/3"];
+        assert_eq!(urls(&diversify_by_host(pages(&single), 1, None)), single);
+        let mixed = ["https://a.test/1", "https://a.test/2", "https://b.test/1"];
+        assert_eq!(urls(&diversify_by_host(pages(&mixed), 0, None)), mixed);
+        assert_eq!(urls(&diversify_by_host(pages(&mixed), 2, None)), mixed);
+        assert!(diversify_by_host(Vec::new(), 1, None).is_empty());
+        // Separate subdomains are separate sites; hostless rows are never moved.
+        let hosts = [
+            "https://docs.a.test/1",
+            "https://blog.a.test/1",
+            "keyvalue:1",
+            "keyvalue:2",
+        ];
+        assert_eq!(urls(&diversify_by_host(pages(&hosts), 1, None)), hosts);
+    }
+
+    #[test]
+    fn diversity_exempts_the_named_site_and_navigational_queries() {
+        let ranked = [
+            "https://docs.python.org/1",
+            "https://docs.python.org/2",
+            "https://blog.test/1",
+            "https://blog.test/2",
+            "https://other.test/1",
+        ];
+        let order = |query: &str| {
+            let understanding = QueryUnderstanding::analyze(query);
+            urls(&diversify_for_query(
+                pages(&ranked),
+                1,
+                query,
+                &understanding,
+            ))
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order("python dict get"),
+            [
+                "https://docs.python.org/1",
+                "https://docs.python.org/2",
+                "https://blog.test/1",
+                "https://other.test/1",
+                "https://blog.test/2",
+            ]
+        );
+        assert_eq!(order("blog.test"), ranked, "a named host is navigational");
+        assert_eq!(order("dict get")[1], "https://blog.test/1");
+        // Every language edition belongs to the exempt encyclopedia.
+        let wiki = [
+            "https://ja.wikipedia.org/1",
+            "https://ja.wikipedia.org/2",
+            "https://a.test/1",
+        ];
+        assert_eq!(
+            urls(&diversify_by_host(pages(&wiki), 1, Some("wikipedia.org"))),
+            wiki
+        );
+    }
+
+    #[test]
+    fn breakdowns_omit_passes_that_did_not_run() {
+        let mut score = ScoreBreakdown {
+            position: 1.0,
+            relevance: 2.0,
+            agreement: 0.5,
+            text_match: 0.25,
+            freshness: 0.0,
+            spam_penalty: 0.25,
+            page_factor: 0.5,
+            authority: -1.0,
+            language: 0.5,
+            embedding: 0.0,
+            site_promotion: 0.0,
+        };
+        assert_eq!(score.total(), 1.25);
+        let json = serde_json::to_value(score).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 9);
+        assert_eq!(
+            serde_json::from_value::<ScoreBreakdown>(json).unwrap(),
+            score
+        );
+        score.embedding = 0.75;
+        score.site_promotion = 2.0;
+        assert_eq!(score.total(), 4.0);
+        let json = serde_json::to_value(score).unwrap();
+        assert_eq!(json["embedding"], 0.75);
+        assert_eq!(json["site_promotion"], 2.0);
+    }
+
     #[test]
     fn order_results_keeps_one_category_together() {
         // Upstream get_ordered_results: results of one category are spread with
@@ -1035,8 +1465,8 @@ mod tests {
             web.score = 10.0 - index as f64;
             results.push(web);
         }
-        let ordered = order_results(&results);
-        assert_eq!(ordered.len(), results.len());
+        order_results(&mut results);
+        let ordered = &results;
         // The higher scored web results keep their order at the front ...
         assert_eq!(
             ordered[..4]
@@ -1080,6 +1510,15 @@ mod tests {
         assert_eq!(page_language("https://docs.python.org/3/library/"), None);
         assert_eq!(page_language("https://example.org/de-facto-standard"), None);
         assert_eq!(page_language("https://id.atlassian.com/login"), None);
+        assert_eq!(page_language("https://no.example.com/status"), None);
+        assert_eq!(
+            page_language("https://fastapi.tiangolo.com/hi/"),
+            Some("hi")
+        );
+        assert_eq!(
+            page_language("https://docs.github.com/cn/enterprise-server@3.2/actions"),
+            Some("zh")
+        );
         assert_eq!(page_language("https://ja.wikipedia.org/wiki/X"), None);
     }
 
@@ -1180,6 +1619,83 @@ mod tests {
             Some("docs.docker.com")
         );
         assert_eq!(canonical_host_for_query("some random topic"), None);
+    }
+
+    #[test]
+    fn named_site_exemption_follows_the_longest_authority_match() {
+        let query = "docker hub";
+        let hub = "https://hub.docker.com";
+        let docs = "https://docs.docker.com";
+        assert_eq!(canonical_host_for_query(query), Some("hub.docker.com"));
+        assert_eq!(authority(query, hub), 1.0);
+        assert!(authority(query, docs) < 1.0);
+        let urls = [
+            format!("{hub}/one"),
+            format!("{hub}/two"),
+            format!("{docs}/one"),
+            format!("{docs}/two"),
+            "https://example.org/".into(),
+        ];
+        let results = urls.iter().map(|url| SearchResult::new(url, url)).collect();
+        let ranked = diversify_by_host(results, 1, canonical_host_for_query(query));
+        assert_eq!(
+            ranked.iter().map(|result| &result.url).collect::<Vec<_>>(),
+            [&urls[0], &urls[1], &urls[2], &urls[4], &urls[3]]
+        );
+    }
+
+    #[test]
+    fn host_allowances_distinguish_ipv6_and_normalize_dns_dots() {
+        let urls = [
+            "https://[2001:db8::1]/a",
+            "https://[2001:db8::1]:8080/b",
+            "https://[2001:db8::2]/a",
+            "https://example.org./a",
+            "https://EXAMPLE.ORG/b",
+            "https://example.net/a",
+        ];
+        let results = urls
+            .iter()
+            .map(|url| SearchResult::new(*url, *url))
+            .collect();
+        let ranked = diversify_by_host(results, 1, None);
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|result| result.url.as_str())
+                .collect::<Vec<_>>(),
+            [urls[0], urls[2], urls[3], urls[5], urls[1], urls[4]]
+        );
+    }
+
+    #[test]
+    fn non_finite_ranking_inputs_yield_numeric_breakdown_fields() {
+        let result = SearchResult::new("https://example.org/rust", "rust");
+        for weight in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e18] {
+            let options = RankingOptions {
+                relevance: weight,
+                authority: weight,
+                consensus: weight,
+                text_match: weight,
+            };
+            let (_, breakdown) = score_candidate(
+                &result,
+                f64::INFINITY,
+                &query_terms("rust"),
+                "rust",
+                &options,
+                &RankingSignals::default(),
+                Utc::now(),
+            );
+            assert_eq!(breakdown.total(), 0.0);
+            let json = serde_json::to_value(breakdown).unwrap();
+            assert!(
+                json.as_object()
+                    .unwrap()
+                    .values()
+                    .all(|field| field.is_number())
+            );
+        }
     }
 
     #[test]
@@ -1295,5 +1811,168 @@ mod tests {
         assert_eq!(authority("some random topic", "https://example.com/"), 0.5);
         // a mirror of an unnamed site is still demoted
         assert_eq!(authority("some docs", "https://docker-docs.uclv.cu/x"), 0.2);
+        // pricing/doc vendors lift official hosts while keeping bare github repo queries neutral
+        assert!(authority("openai api pricing", "https://openai.com/api/pricing") > 0.8);
+        assert!(authority("openai api pricing", "https://vercel.com/ai-gateway") < 0.5);
+        assert!(authority("anthropic claude api pricing", "https://anthropic.com/api") > 0.8);
+        assert!(authority("cloudflare workers 料金", "https://www.cloudflare.com/") > 0.8);
+        assert_eq!(
+            authority(
+                "github actions workflow syntax",
+                "https://docs.github.com/actions/reference/workflow-syntax"
+            ),
+            1.0
+        );
+        assert_eq!(
+            authority("some repo github", "https://github.com/example/repo"),
+            0.5
+        );
+    }
+
+    #[test]
+    fn relevance_suppresses_zero_hits_and_mixed_script_boilerplate() {
+        let ja_terms = query_terms("Cloudflare Workers 料金 プラン");
+        assert_eq!(
+            relevance(
+                "https://example.org/deep/unrelated/page",
+                "Unrelated",
+                "nothing matches",
+                &ja_terms
+            ),
+            0.0
+        );
+        let boilerplate = relevance(
+            "https://developer.mozilla.org/ja/docs/Web/CSS/Layout_cookbook",
+            "CSS レイアウト プラン",
+            "料金とプランの説明",
+            &ja_terms,
+        );
+        let targeted = relevance(
+            "https://www.cloudflare.com/ja-jp/plans/developer-platform/",
+            "Cloudflare Workers プラン",
+            "Cloudflare Workers の料金プラン",
+            &ja_terms,
+        );
+        assert!(boilerplate < 0.2, "got {boilerplate}");
+        assert!(targeted > 0.8, "got {targeted}");
+    }
+
+    #[test]
+    fn unmatched_mdn_filter_drops_noise_and_keeps_relevant_hits() {
+        let make = |engines: &[&str], url: &str, title: &str, content: &str| SearchResult {
+            url: url.to_string(),
+            title: title.to_string(),
+            content: content.to_string(),
+            engines: engines.iter().map(|s| (*s).to_string()).collect(),
+            ..SearchResult::default()
+        };
+        let cf_terms = query_terms("Cloudflare Workers 料金 プラン");
+        let mdn_noise = make(
+            &["mdn"],
+            "https://developer.mozilla.org/ja/docs/Web/CSS/Layout_cookbook",
+            "CSS レイアウト料理帳",
+            "プランと料金の例",
+        );
+        assert!(is_unmatched_mdn_result(&mdn_noise, &cf_terms));
+
+        let mdn_zero = make(
+            &["mdn"],
+            "https://developer.mozilla.org/ja/docs/Learn/Express",
+            "Express チュートリアル",
+            "本番環境への展開",
+        );
+        assert!(is_unmatched_mdn_result(&mdn_zero, &cf_terms));
+
+        // Multi-engine consensus and non-MDN results are never dropped.
+        let consensus = make(
+            &["mdn", "mwmbl"],
+            "https://developer.mozilla.org/ja/docs/Web/CSS/Layout_cookbook",
+            "CSS レイアウト料理帳",
+            "プランと料金の例",
+        );
+        assert!(!is_unmatched_mdn_result(&consensus, &cf_terms));
+        let other = make(
+            &["wikipedia"],
+            "https://ja.wikipedia.org/wiki/Docker",
+            "Docker",
+            "コンテナ技術",
+        );
+        assert!(!is_unmatched_mdn_result(&other, &cf_terms));
+
+        // Matching ASCII terms and site-selector-only queries stay intact.
+        let fetch_terms = query_terms("fetch API 使い方");
+        let mdn_hit = make(
+            &["mdn"],
+            "https://developer.mozilla.org/ja/docs/Web/API/Fetch_API",
+            "Fetch API",
+            "リソースを取得する API",
+        );
+        assert!(!is_unmatched_mdn_result(&mdn_hit, &fetch_terms));
+
+        let selector_only = query_terms("mdn 配列");
+        let mdn_array = make(
+            &["mdn"],
+            "https://developer.mozilla.org/ja/docs/Web/JavaScript/Reference/Global_Objects/Array",
+            "Array",
+            "配列オブジェクト",
+        );
+        assert!(!is_unmatched_mdn_result(&mdn_array, &selector_only));
+        assert!(!is_unmatched_mdn_result(&mdn_noise, &[]));
+    }
+
+    #[test]
+    fn japanese_query_terms_split_at_boundaries_and_keep_short_tech_tokens() {
+        let terms = query_terms("日本語 ドキュメント");
+        assert!(!terms.contains(&"語ド".to_string()));
+        assert!(terms.contains(&"日本".to_string()));
+        assert!(terms.contains(&"ドキ".to_string()));
+
+        let mixed = query_terms("go 配列 ai");
+        assert!(mixed.contains(&"go".to_string()));
+        assert!(mixed.contains(&"ai".to_string()));
+        assert!(mixed.contains(&"配列".to_string()));
+
+        assert!(!matches_term("https://github.com/org/repo", "git"));
+        assert!(matches_term("https://git-scm.com/docs/git-rebase", "git"));
+        assert!(!matches_term("https://google.com/", "go"));
+    }
+
+    #[test]
+    fn mixed_script_and_pricing_authorities_resolve_main_domains() {
+        assert_eq!(canonical_host_for_query("react公式"), Some("ja.react.dev"));
+        assert_eq!(canonical_host_for_query("aws料金"), Some("aws.amazon.com"));
+        assert_eq!(canonical_host_for_query("stripe 料金"), Some("stripe.com"));
+        assert_eq!(canonical_host_for_query("claude 料金"), Some("claude.com"));
+        assert_eq!(
+            canonical_host_for_query("気象庁天気予報"),
+            Some("jma.go.jp")
+        );
+        let pricing_rel = relevance(
+            "https://example.com/pricing",
+            "Pricing Plans",
+            "Monthly plans",
+            &query_terms("example 料金"),
+        );
+        let plain_rel = relevance(
+            "https://example.com/about",
+            "About Example",
+            "Company overview",
+            &query_terms("example 料金"),
+        );
+        assert!(pricing_rel > plain_rel);
+        assert!(
+            wikipedia_language_penalty("富士山", "https://en.m.wikipedia.org/wiki/Mount_Fuji")
+                < 0.0
+        );
+    }
+
+    #[test]
+    fn id_bonus_uses_char_count_not_utf8_bytes() {
+        let with_ja_num = relevance("https://example.com/第3", "案内", "説明", &["第3".into()]);
+        let with_ja_word = relevance("https://example.com/第章", "案内", "説明", &["第章".into()]);
+        assert_eq!(with_ja_num, with_ja_word);
+        let rfc = relevance("https://example.com/rfc9110", "x", "x", &["rfc9110".into()]);
+        let no_rfc = relevance("https://example.com/other", "x", "x", &["rfc9110".into()]);
+        assert!(rfc > no_rfc + 0.2);
     }
 }

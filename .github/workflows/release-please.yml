@@ -95,6 +95,8 @@ jobs:
       id-token: write
       attestations: write
     uses: ./.github/workflows/release.yml
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     with:
       tag: ${{ needs.prepare.outputs.tag }}
       source_ref: ${{ needs.prepare.outputs.sha }}

@@ -1,0 +1,73 @@
+merge_queue:
+  mode: serial
+  max_parallel_checks: 1
+  reset_on_external_merge: always
+  queue_controls_comment: false
+  status_comments: outcomes
+
+merge_protections_settings:
+  auto_merge_conditions:
+    - base = main
+    - -draft
+    - -conflict
+    - -closed
+    - -label = merge:hold
+    - -label = needs-design
+    - -label = needs-ci
+    - "#changes-requested-reviews-by = 0"
+    - "#review-threads-unresolved = 0"
+    - or:
+        - author = sahenjp
+        - author = dependabot[bot]
+        - author = github-actions[bot]
+        - author = release-please[bot]
+        - approved-reviews-by = sahenjp
+
+merge_protections:
+  - name: required-ci
+    if:
+      - base = main
+    success_conditions:
+      - check-success = test (ubuntu-latest)
+      - check-success = test (macos-latest)
+      - check-success = test (windows-latest)
+      - check-success = no-default-features
+      - check-success = msrv
+      - check-success = docker
+      - check-success = linux-arm64
+      - check-success = workflow-lint
+      - check-success = security / audit
+      - check-success = docker-arm64
+      - check-success = mysql-integration
+      - check-success = sdk
+
+queue_rules:
+  - name: main
+    batch_size: 1
+    max_checks_retries: 0
+    branch_protection_injection_mode: queue
+    merge_method: squash
+    update_method: merge
+    queue_conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - -closed
+      - -label = merge:hold
+      - -label = needs-design
+      - -label = needs-ci
+      - "#changes-requested-reviews-by = 0"
+      - "#review-threads-unresolved = 0"
+      - or:
+          - author = sahenjp
+          - author = dependabot[bot]
+          - author = github-actions[bot]
+          - author = release-please[bot]
+          - approved-reviews-by = sahenjp
+
+priority_rules:
+  - name: fast
+    conditions:
+      - label = merge:fast
+    priority: high
+    allow_checks_interruption: false

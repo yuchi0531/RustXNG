@@ -74,6 +74,7 @@ def run(binary, settings_path, workdir, env, query, known_url):
             stdout=subprocess.PIPE,
             stderr=log,
             text=True,
+            encoding="utf-8",
             bufsize=1,
             env=env,
             cwd=workdir,
@@ -109,7 +110,7 @@ def run(binary, settings_path, workdir, env, query, known_url):
                 tool.get("name")
                 for tool in (listing or {}).get("result", {}).get("tools", [])
             ]
-            for expected in ("search", "read_page", "scrape_page"):
+            for expected in ("search", "read_page", "scrape_page", "research"):
                 if expected not in tools:
                     raise McpSmokeError(
                         "tools/list lacks " + repr(expected) + ": " + repr(tools)

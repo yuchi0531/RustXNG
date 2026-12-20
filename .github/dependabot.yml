@@ -8,23 +8,65 @@ updates:
       dependencies:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # tiktoken 5.x calls u64::isolate_lowest_one, unavailable on MSRV 1.89.
+      - dependency-name: "tiktoken"
+        versions: [">= 5.0.0"]
     open-pull-requests-limit: 5
   - package-ecosystem: cargo
     directory: /fuzz
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
   - package-ecosystem: npm
     directory: /tools/page-renderer
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      # Playwright 1.66.0 crashes Firefox in test.cjs worker fetch test.
+      - dependency-name: "playwright"
+        versions: ["1.66.0"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+  - package-ecosystem: npm
+    directory: /sdk/typescript
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+  - package-ecosystem: npm
+    directory: /site
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
   - package-ecosystem: github-actions
     directory: /
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     schedule:
       interval: monthly
   - package-ecosystem: docker
     directory: /
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     schedule:
       interval: weekly
     open-pull-requests-limit: 2

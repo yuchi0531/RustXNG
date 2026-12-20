@@ -1,19 +1,19 @@
 # Repository settings record
 
-These JSON files record the settings verified on 2026-12-13. Committing them does **not** automatically apply settings.
+These JSON files record the settings verified on 2026-12-18. Committing them does **not** automatically apply settings.
 Do not run an unreviewed settings file from a contributor branch with an administrator token.
 
-- `repository.json`: Discussions enabled, squash-only merges, merged branches retained, auto-merge available.
+- `repository.json`: Discussions enabled, squash-only merges, merged branches automatically deleted, auto-merge available.
 - `main-protection.json`: up-to-date required checks from GitHub Actions app 15368, PR workflow,
   conversation resolution, linear history, no force pushes or branch deletion.
-- `release-tags.json`: `v*` tag updates/deletion restricted, with only the owner's account as bypass actor. Authorized writers and release automation may create tags; the release pipeline requires matching versions and the exact successful main CI commit before publication.
+- `release-tags.json`: `v*` tag updates/deletion restricted, with no bypass actors. Authorized writers and release automation may create tags; the release pipeline requires matching versions and the exact successful main CI commit before publication.
 
 The main approval count is initially zero because the owner is the only maintainer. Administrator emergency bypass
 is retained (`enforce_admins=false`); this is not an unrestricted bypass for ordinary write collaborators.
 Before the first write invitation, follow [MAINTAINERS.md](../../MAINTAINERS.md) and require one approval.
 
 Required checks cover Linux/macOS/Windows, no-default-features, msrv, docker, linux-arm64,
-workflow-lint, security / audit, docker-arm64 and mysql-integration. PR branches must update to this CI base.
+workflow-lint, security / audit, docker-arm64, mysql-integration and sdk. PR branches must update to this CI base.
 
 [CodeQL quality](../workflows/code-quality.yml) checks Rust, Python and JavaScript/TypeScript
 on pull requests, pushes to main and a weekly schedule. It runs the code quality suites only
@@ -29,21 +29,21 @@ Contributor access still follows [MAINTAINERS.md](../../MAINTAINERS.md); reposit
 An owner can reconcile repository and main settings after reviewing the live values:
 
 ```bash
-gh api repos/sahenjp/rustxng
-gh api repos/sahenjp/rustxng/branches/main/protection
-gh api repos/sahenjp/rustxng/rulesets
+gh api repos/RustXNG/RustXNG
+gh api repos/RustXNG/RustXNG/branches/main/protection
+gh api repos/RustXNG/RustXNG/rulesets
 # Writes, only after reviewing the JSON:
-gh api --method PATCH repos/sahenjp/rustxng --input .github/repository-settings/repository.json
-gh api --method PUT repos/sahenjp/rustxng/branches/main/protection --input .github/repository-settings/main-protection.json
-gh api --method PUT repos/sahenjp/rustxng/actions/permissions --input .github/repository-settings/actions-permissions.json
-gh api --method PUT repos/sahenjp/rustxng/actions/permissions/workflow --input .github/repository-settings/workflow-permissions.json
+gh api --method PATCH repos/RustXNG/RustXNG --input .github/repository-settings/repository.json
+gh api --method PUT repos/RustXNG/RustXNG/branches/main/protection --input .github/repository-settings/main-protection.json
+gh api --method PUT repos/RustXNG/RustXNG/actions/permissions --input .github/repository-settings/actions-permissions.json
+gh api --method PUT repos/RustXNG/RustXNG/actions/permissions/workflow --input .github/repository-settings/workflow-permissions.json
 ```
 
-The tag ruleset already exists (ID 29412364). Review its live settings before updating it.
+The tag ruleset already exists (ID 26350142). Review its live settings before updating it.
 
 ```bash
-gh api repos/sahenjp/rustxng/rulesets/29412364
-gh api --method PUT repos/sahenjp/rustxng/rulesets/29412364 --input .github/repository-settings/release-tags.json
+gh api repos/RustXNG/RustXNG/rulesets/26350142
+gh api --method PUT repos/RustXNG/RustXNG/rulesets/26350142 --input .github/repository-settings/release-tags.json
 ```
 
-If ownership or the active maintainer roster changes, review the bypass account, CODEOWNERS, and approval count together.
+If ownership or the active maintainer roster changes, review the bypass policy, CODEOWNERS, and approval count together.

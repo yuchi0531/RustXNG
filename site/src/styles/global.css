@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+:root,
+[data-theme='dark'] {
+  --bg: #060608;
+  --bg-elevated: #0c0d11;
+  --surface: #111319;
+  --surface-hover: #171a23;
+  --ink: #f5f5f7;
+  --ink-secondary: #9ca3af;
+  --ink-muted: #666c7a;
+  --rule: rgba(255, 255, 255, 0.09);
+  --rule-strong: rgba(255, 255, 255, 0.16);
+  --accent: #ea5828;
+  --accent-bright: #ff7a45;
+  --cta-bg: #f5f5f7;
+  --cta-ink: #060608;
+  --ok: #34d399;
+  --bevel: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+[data-theme='light'] {
+  --bg: #f8f8f7;
+  --bg-elevated: #ffffff;
+  --surface: #f1f1ee;
+  --surface-hover: #e7e7e3;
+  --ink: #0e1015;
+  --ink-secondary: #4b5260;
+  --ink-muted: #7c8391;
+  --rule: rgba(14, 16, 21, 0.09);
+  --rule-strong: rgba(14, 16, 21, 0.18);
+  --accent: #d9481c;
+  --accent-bright: #ea5828;
+  --cta-bg: #0e1015;
+  --cta-ink: #ffffff;
+  --ok: #15803d;
+  --bevel: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+
+html {
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto,
+    'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP',
+    'Yu Gothic', Meiryo, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  scroll-behavior: smooth;
+  overflow-x: clip;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--ink);
+  overflow-x: clip;
+  transition: background-color 220ms ease, color 220ms ease;
+}
+
+.font-mono-tech {
+  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas,
+    'Liberation Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.hairline {
+  border-color: var(--rule);
+}
+
+.hairline-strong {
+  border-color: var(--rule-strong);
+}
+
+.os-panel {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--rule);
+  box-shadow: var(--bevel);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

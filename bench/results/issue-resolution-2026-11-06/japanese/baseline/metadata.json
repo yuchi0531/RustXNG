@@ -11,7 +11,7 @@
       "sha256": "9a1f7ad44707297ea3f2e0ed6a58ca09e2394275841c4f41b128019a800ac450"
     },
     "broad_fresh": {
-      "path": "/home/sahen/File/Prog/rustxng-finish-open-prs-20261106/bench/japanese-search/broad_fresh.json",
+      "path": "/home/user/File/Prog/rustxng-finish-open-prs-20261106/bench/japanese-search/broad_fresh.json",
       "sha256": "933f8f3e37449b8c7e6c4ccb26164317b9fa09fa72e5ff7e94afe24e095c234b"
     }
   },
@@ -53,7 +53,7 @@
         "sha256": "9a1f7ad44707297ea3f2e0ed6a58ca09e2394275841c4f41b128019a800ac450"
       },
       "broad_fresh": {
-        "path": "/home/sahen/File/Prog/rustxng-finish-open-prs-20261106/bench/japanese-search/broad_fresh.json",
+        "path": "/home/user/File/Prog/rustxng-finish-open-prs-20261106/bench/japanese-search/broad_fresh.json",
         "sha256": "933f8f3e37449b8c7e6c4ccb26164317b9fa09fa72e5ff7e94afe24e095c234b"
       }
     },

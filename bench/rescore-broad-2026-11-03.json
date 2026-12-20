@@ -4,7 +4,7 @@
   "source": "bench/results/japanese-2026-11-02/observations.jsonl.gz",
   "source_sha256": "3c1094290f787f7b5ea62201d4036515f9ea7599f3172bb019437116b4028035",
   "evaluator_commit": "70605ea01660dbe015d2ec805b9bd351092191ab",
-  "fix_pr": "https://github.com/sahenjp/RustXNG/pull/81",
+  "fix_pr": "https://github.com/RustXNG/RustXNG/pull/81",
   "conditions": {
     "default": {
       "observations": 12,

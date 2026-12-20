@@ -1,0 +1,104 @@
+---
+import '../styles/global.css';
+
+interface Props {
+  lang: 'ja' | 'en';
+  title: string;
+  description: string;
+}
+
+const { lang, title, description } = Astro.props;
+const siteOrigin = 'https://xng.sahen.site';
+const canonicalUrl = lang === 'en' ? `${siteOrigin}/en/` : `${siteOrigin}/`;
+const ogImageUrl = `${siteOrigin}/logo-wordmark.png`;
+const ogLocale = lang === 'en' ? 'en_US' : 'ja_JP';
+const ogLocaleAlternate = lang === 'en' ? 'ja_JP' : 'en_US';
+
+// Structured data describes the application served by this page.
+const softwareSchema = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'RustXNG',
+  applicationCategory: 'DeveloperApplication',
+  applicationSubCategory: 'Metasearch engine',
+  operatingSystem: 'Linux, macOS, Windows',
+  description,
+  url: `${siteOrigin}/`,
+  codeRepository: 'https://github.com/RustXNG/RustXNG',
+  license: 'https://www.gnu.org/licenses/agpl-3.0.html',
+  programmingLanguage: 'Rust',
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  inLanguage: lang,
+};
+---
+
+<!doctype html>
+<html lang={lang} data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content={description} />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="canonical" href={canonicalUrl} />
+    <link rel="alternate" hreflang="ja" href={`${siteOrigin}/`} />
+    <link rel="alternate" hreflang="en" href={`${siteOrigin}/en/`} />
+    <link rel="alternate" hreflang="x-default" href={`${siteOrigin}/`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="RustXNG" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:locale" content={ogLocale} />
+    <meta property="og:locale:alternate" content={ogLocaleAlternate} />
+    <meta property="og:image" content={ogImageUrl} />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="960" />
+    <meta property="og:image:height" content="260" />
+    <meta property="og:image:alt" content="RustXNG wordmark" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImageUrl} />
+    <meta name="twitter:image:alt" content="RustXNG wordmark" />
+    <title>{title}</title>
+    <script type="application/ld+json" set:html={JSON.stringify(softwareSchema)} />
+    <script is:inline>
+      (function () {
+        const saved = localStorage.getItem('rustxng-theme');
+        document.documentElement.dataset.theme =
+          saved === 'light' || saved === 'dark' ? saved : 'dark';
+      })();
+    </script>
+  </head>
+  <body>
+    <slot />
+    <script is:inline>
+      function syncControls() {
+        const btn = document.getElementById('theme-toggle');
+        if (btn) {
+          btn.onclick = () => {
+            const next =
+              document.documentElement.dataset.theme === 'dark'
+                ? 'light'
+                : 'dark';
+            document.documentElement.dataset.theme = next;
+            localStorage.setItem('rustxng-theme', next);
+          };
+        }
+        const langLink = document.getElementById('lang-toggle');
+        if (langLink) {
+          const persistLang = () => {
+            const choice = langLink.getAttribute('data-lang-choice');
+            if (choice === 'ja' || choice === 'en') {
+              document.cookie =
+                'rustxng_lang=' + choice + '; Path=/; Max-Age=31536000; SameSite=Lax';
+            }
+          };
+          langLink.onpointerdown = persistLang;
+          langLink.onclick = persistLang;
+        }
+      }
+      syncControls();
+    </script>
+  </body>
+</html>
