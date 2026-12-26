@@ -80,6 +80,33 @@ fn specific_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `ift` and `rdt` keep reports on the same event distinct in the title.
+fn report_detail(info_type: &str, rdt: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let info_type = info_type.trim();
+    if !info_type.is_empty() {
+        parts.push(info_type.to_string());
+    }
+    let rdt = rdt.trim();
+    if !rdt.is_empty() {
+        let stamp = if rdt.len() >= 16
+            && rdt.is_char_boundary(10)
+            && rdt.is_char_boundary(16)
+            && rdt.as_bytes()[10] == b'T'
+        {
+            format!("{} {}", &rdt[..10], &rdt[11..16])
+        } else {
+            rdt.to_string()
+        };
+        parts.push(stamp);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 /// 気象庁, the Japan Meteorological Agency, recent quake reports.
 pub struct Jma {
     meta: EngineMeta,
@@ -128,6 +155,7 @@ impl Engine for Jma {
             // `ift` is the report kind (発表 / 訂正), distinct from `ttl`.
             let info_type = json_str(item, "ift");
             let event_id = json_str(item, "eid");
+            let published = json_str(item, "rdt");
 
             if !tokens.is_empty() {
                 let haystack = [
@@ -145,8 +173,9 @@ impl Engine for Jma {
             }
 
             // Every feed entry's `ttl` is the same ("震源・震度情報"), so the
-            // title has to name the event to stay distinct across results.
-            let title = if ttl.trim().is_empty() {
+            // title has to name the event and the report itself to stay
+            // distinct across results.
+            let base_title = if ttl.trim().is_empty() {
                 hypocenter.clone()
             } else if hypocenter.trim().is_empty() {
                 ttl.clone()
@@ -159,6 +188,20 @@ impl Engine for Jma {
                     hypocenter.trim(),
                     magnitude.trim()
                 )
+            };
+            let detail = report_detail(&info_type, &published);
+            let title = if let Some(prefix) = base_title.strip_suffix('）') {
+                match detail.as_deref() {
+                    Some(detail) => format!("{prefix} / {detail}）"),
+                    None => base_title.clone(),
+                }
+            } else {
+                match detail.as_deref() {
+                    Some(detail) if !base_title.trim().is_empty() => {
+                        format!("{}（{}）", base_title.trim(), detail)
+                    }
+                    _ => base_title.clone(),
+                }
             };
             if title.trim().is_empty() {
                 continue;
@@ -174,10 +217,15 @@ impl Engine for Jma {
             if !max_intensity.trim().is_empty() {
                 parts.push(format!("最大震度 {max_intensity}"));
             }
+            let content = if parts.is_empty() {
+                "地震情報".to_string()
+            } else {
+                format!("地震情報 / {}", parts.join(" / "))
+            };
             results.push(
                 ResultBuilder::new(ENTRY_URL, title)
-                    .content(parts.join(" / "))
-                    .published_date(json_str(item, "rdt"))
+                    .content(content)
+                    .published_date(published)
                     .metadata("magnitude", magnitude)
                     .metadata("max_intensity", max_intensity)
                     .metadata("hypocenter", hypocenter)
@@ -246,11 +294,14 @@ mod tests {
         assert_eq!(items.len(), 3);
         match &items[0] {
             EngineItem::Result(result) => {
-                assert_eq!(result.title, "震源・震度情報（愛知県東部 M3.3）");
+                assert_eq!(
+                    result.title,
+                    "震源・震度情報（愛知県東部 M3.3 / 発表 2026-11-08 02:06）"
+                );
                 assert_eq!(result.url, ENTRY_URL);
                 assert_eq!(
                     result.content,
-                    "愛知県東部 / マグニチュード 3.3 / 最大震度 2"
+                    "地震情報 / 愛知県東部 / マグニチュード 3.3 / 最大震度 2"
                 );
                 assert_eq!(
                     result.published_date.as_deref(),
@@ -288,8 +339,11 @@ mod tests {
         let items = parse(FIXTURE, "地震", engine());
         match &items[2] {
             EngineItem::Result(result) => {
-                assert_eq!(result.title, "沖縄県石垣島近傍");
-                assert_eq!(result.content, "沖縄県石垣島近傍 / マグニチュード 4.0");
+                assert_eq!(result.title, "沖縄県石垣島近傍（2026-11-06 12:00）");
+                assert_eq!(
+                    result.content,
+                    "地震情報 / 沖縄県石垣島近傍 / マグニチュード 4.0"
+                );
                 assert!(!result.metadata.contains_key("max_intensity"));
             }
             _ => panic!("expected a result"),
@@ -332,6 +386,25 @@ mod tests {
     }
 
     #[test]
+    fn repeated_events_with_distinct_report_details_pass_the_quality_check() {
+        let fixture = r#"[
+          {"rdt":"2026-11-08T02:06:00+09:00","ttl":"震源・震度情報","ift":"発表","anm":"神奈川県東部","mag":"4.3","maxi":"3"},
+          {"rdt":"2026-11-08T02:10:00+09:00","ttl":"震源・震度情報","ift":"訂正","anm":"神奈川県東部","mag":"4.3","maxi":"3"},
+          {"rdt":"2026-11-08T02:14:00+09:00","ttl":"震源・震度情報","ift":"発表","anm":"神奈川県東部","mag":"4.3","maxi":"3"},
+          {"rdt":"2026-11-08T02:18:00+09:00","ttl":"震源・震度情報","ift":"訂正","anm":"神奈川県東部","mag":"4.3","maxi":"3"},
+          {"rdt":"2026-11-08T02:22:00+09:00","ttl":"震源・震度情報","ift":"発表","anm":"神奈川県東部","mag":"4.3","maxi":"3"},
+          {"rdt":"2026-11-08T02:26:00+09:00","ttl":"震源・震度情報","ift":"訂正","anm":"神奈川県東部","mag":"4.3","maxi":"3"}
+        ]"#;
+        let items = parse(fixture, "地震", engine());
+        assert_eq!(items.len(), 6);
+        assert_eq!(
+            crate::quality::inspect(&query("地震"), &items),
+            None,
+            "same ttl/anm/mag entries with different ift/rdt must stay distinct and related"
+        );
+    }
+
+    #[test]
     fn a_generic_query_keeps_the_whole_feed() {
         for text in ["地震", "quake", "地震 情報", ""] {
             assert_eq!(parse(FIXTURE, text, engine()).len(), 3, "query: {text}");
@@ -344,7 +417,10 @@ mod tests {
         assert_eq!(items.len(), 1);
         match &items[0] {
             EngineItem::Result(result) => {
-                assert_eq!(result.title, "震源・震度情報（愛知県東部 M3.3）");
+                assert_eq!(
+                    result.title,
+                    "震源・震度情報（愛知県東部 M3.3 / 発表 2026-11-08 02:06）"
+                );
                 assert_eq!(
                     result.metadata.get("hypocenter").map(String::as_str),
                     Some("愛知県東部")

@@ -2721,6 +2721,7 @@ pub fn unresponsive_text(error_type: &str, suspended: bool) -> String {
         "too many requests" => "Too many requests".to_string(),
         "http error" => "HTTP error".to_string(),
         "parsing error" => "Parsing error".to_string(),
+        "suspicious response" => "Suspicious response".to_string(),
         "suspended" => "Suspended".to_string(),
         "resting" => "Resting: no results lately".to_string(),
         "circuit open" => "Circuit open: skipped after repeated failures".to_string(),
@@ -5565,6 +5566,10 @@ mod tests {
         assert_eq!(
             unresponsive_text("parsing error", true),
             "Suspended: Parsing error"
+        );
+        assert_eq!(
+            unresponsive_text("suspicious response", true),
+            "Suspended: Suspicious response"
         );
         assert_eq!(unresponsive_text("timeout", false), "Timeout");
         assert_eq!(

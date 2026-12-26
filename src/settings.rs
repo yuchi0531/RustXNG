@@ -2007,6 +2007,9 @@ fn merge_engines_by_name(
         match merged.iter_mut().find(|entry| entry.name == engine.name) {
             Some(existing) => {
                 // User entries win field by field; unset fields keep the default.
+                if !engine.engine.is_empty() {
+                    existing.engine = engine.engine.clone();
+                }
                 if engine.shortcut.is_some() {
                     existing.shortcut = engine.shortcut.clone();
                 }
@@ -2418,6 +2421,43 @@ disabled = true
             "shipped engines stay"
         );
         assert_eq!(settings.ui.default_locale, "en");
+    }
+
+    #[test]
+    fn an_explicit_engine_type_overrides_the_default_engine() {
+        let defaults = Settings::defaults();
+        assert_eq!(
+            defaults.engine("pub.dev").expect("pub.dev").engine,
+            "json_engine"
+        );
+
+        let settings = merged_toml(
+            r#"
+[[engines]]
+name = "pub.dev"
+engine = "xpath"
+search_url = "https://pub.dev/packages?q={query}&page={pageno}"
+"#,
+        );
+        let pub_dev = settings.engine("pub.dev").expect("pub.dev");
+        assert_eq!(pub_dev.engine, "xpath");
+        assert_eq!(
+            pub_dev.search_url.as_deref(),
+            Some("https://pub.dev/packages?q={query}&page={pageno}")
+        );
+        assert_eq!(pub_dev.disabled, Some(true));
+
+        let without_engine = merged_toml(
+            r#"
+[[engines]]
+name = "pub.dev"
+search_url = "https://pub.dev/packages?q={query}&page={pageno}"
+"#,
+        );
+        assert_eq!(
+            without_engine.engine("pub.dev").expect("pub.dev").engine,
+            "json_engine"
+        );
     }
 
     #[test]
