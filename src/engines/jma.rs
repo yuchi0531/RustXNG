@@ -8,9 +8,10 @@
 //! (`anm`), the magnitude (`mag`, a string), the maximum intensity (`maxi`)
 //! and the publication time (`rdt`, RFC 3339).
 //!
-//! There is no per-event detail feed behind this endpoint, so every result
-//! points at the quake information entry page instead of a guessed
-//! per-item URL.
+//! Each entry also names its per-report JSON file (`json`). When that name is
+//! a safe relative filename, the result links to the report document under
+//! `/bosai/quake/data/`; entries without a usable name fall back to the quake
+//! information entry page.
 //!
 //! The feed is unfiltered — it holds every report type — so a query that names
 //! something specific (a place, a magnitude) narrows it here, while a bare
@@ -40,6 +41,7 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 };
 
 const FEED_URL: &str = "https://www.jma.go.jp/bosai/quake/data/list.json";
+const DETAIL_URL: &str = "https://www.jma.go.jp/bosai/quake/data/";
 const ENTRY_URL: &str = "https://www.jma.go.jp/bosai/quake/";
 
 /// Query words that describe the feed itself rather than one event. A query
@@ -107,6 +109,28 @@ fn report_detail(info_type: &str, rdt: &str) -> Option<String> {
     }
 }
 
+/// Whether `name` is a plain relative JSON filename safe to append to the
+/// JMA data directory URL.
+fn safe_report_filename(name: &str) -> bool {
+    name.len() > ".json".len()
+        && name.ends_with(".json")
+        && !name.contains("..")
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        })
+}
+
+/// Per-report URL when the feed supplies a safe `json` filename, otherwise
+/// the shared quake information entry page.
+fn report_url(report_json: &str) -> String {
+    let name = report_json.trim();
+    if safe_report_filename(name) {
+        format!("{DETAIL_URL}{name}")
+    } else {
+        ENTRY_URL.to_string()
+    }
+}
+
 /// 気象庁, the Japan Meteorological Agency, recent quake reports.
 pub struct Jma {
     meta: EngineMeta,
@@ -156,6 +180,7 @@ impl Engine for Jma {
             let info_type = json_str(item, "ift");
             let event_id = json_str(item, "eid");
             let published = json_str(item, "rdt");
+            let report_json = json_str(item, "json");
 
             if !tokens.is_empty() {
                 let haystack = [
@@ -223,7 +248,7 @@ impl Engine for Jma {
                 format!("地震情報 / {}", parts.join(" / "))
             };
             results.push(
-                ResultBuilder::new(ENTRY_URL, title)
+                ResultBuilder::new(report_url(&report_json), title)
                     .content(content)
                     .published_date(published)
                     .metadata("magnitude", magnitude)
@@ -249,8 +274,8 @@ mod tests {
     /// Trimmed from the live feed: the first entry from the spec, one Tokyo
     /// entry, and one entry without a report type.
     const FIXTURE: &str = r#"[
-      {"ctt":"20261108020645","eid":"20261108020357","rdt":"2026-11-08T02:06:00+09:00","ttl":"震源・震度情報","ift":"発表","ser":"1","at":"2026-11-08T02:03:00+09:00","anm":"愛知県東部","acd":"450","cod":"+34.9+137.6-40000/","mag":"3.3","maxi":"2"},
-      {"ctt":"20261107120000","eid":"20261107115800","rdt":"2026-11-07T12:00:00+09:00","ttl":"震源・震度情報","at":"2026-11-07T11:58:00+09:00","anm":"東京都23区","mag":"2.4","maxi":"1"},
+      {"ctt":"20261108020645","eid":"20261108020357","rdt":"2026-11-08T02:06:00+09:00","ttl":"震源・震度情報","ift":"発表","ser":"1","at":"2026-11-08T02:03:00+09:00","anm":"愛知県東部","acd":"450","cod":"+34.9+137.6-40000/","mag":"3.3","maxi":"2","json":"20261108020645_20261108020357_VXSE5k_1.json"},
+      {"ctt":"20261107120000","eid":"20261107115800","rdt":"2026-11-07T12:00:00+09:00","ttl":"震源・震度情報","at":"2026-11-07T11:58:00+09:00","anm":"東京都23区","mag":"2.4","maxi":"1","json":"20261107120000_20261107115800_TEST01_1.json"},
       {"ctt":"20261106120000","eid":"20261106115800","rdt":"2026-11-06T12:00:00+09:00","ttl":"","at":"2026-11-06T11:58:00+09:00","anm":"沖縄県石垣島近傍","mag":"4.0","maxi":""}
     ]"#;
 
@@ -298,7 +323,10 @@ mod tests {
                     result.title,
                     "震源・震度情報（愛知県東部 M3.3 / 発表 2026-11-08 02:06）"
                 );
-                assert_eq!(result.url, ENTRY_URL);
+                assert_eq!(
+                    result.url,
+                    format!("{DETAIL_URL}20261108020645_20261108020357_VXSE5k_1.json")
+                );
                 assert_eq!(
                     result.content,
                     "地震情報 / 愛知県東部 / マグニチュード 3.3 / 最大震度 2"
@@ -348,6 +376,42 @@ mod tests {
             }
             _ => panic!("expected a result"),
         }
+    }
+
+    #[test]
+    fn report_urls_are_per_entry_and_unsafe_filenames_fall_back() {
+        let fixture = r#"[
+          {"json":"20261108020645_20261108020357_VXSE5k_1.json","rdt":"2026-11-08T02:06:00+09:00","ttl":"震源・震度情報","ift":"発表","anm":"新潟県下越地方","mag":"2.3","maxi":"1"},
+          {"json":"20261108020645_20261108020357_VXSE5k_2.json","rdt":"2026-11-08T02:07:00+09:00","ttl":"震源・震度情報","ift":"訂正","anm":"熊本県天草・芦北地方","mag":"2.6","maxi":"1"},
+          {"rdt":"2026-11-08T02:08:00+09:00","ttl":"震源・震度情報","anm":"東京都23区","mag":"2.4","maxi":"1"},
+          {"json":"../x.json","rdt":"2026-11-08T02:09:00+09:00","ttl":"震源・震度情報","anm":"大阪府北部","mag":"2.5","maxi":"1"},
+          {"json":"a/b.json","rdt":"2026-11-08T02:10:00+09:00","ttl":"震源・震度情報","anm":"京都府南部","mag":"2.2","maxi":"1"}
+        ]"#;
+        let items = parse(fixture, "地震", engine());
+        let results: Vec<_> = items
+            .iter()
+            .map(|item| match item {
+                EngineItem::Result(result) => result,
+                _ => panic!("expected a result"),
+            })
+            .collect();
+        assert_eq!(results.len(), 5);
+        assert_eq!(
+            results[0].url,
+            format!("{DETAIL_URL}20261108020645_20261108020357_VXSE5k_1.json")
+        );
+        assert_eq!(
+            results[1].url,
+            format!("{DETAIL_URL}20261108020645_20261108020357_VXSE5k_2.json")
+        );
+        assert_ne!(results[0].url, results[1].url);
+        for result in &results[2..] {
+            assert_eq!(result.url, ENTRY_URL);
+        }
+        assert!(results[0].title.contains("新潟県下越地方"));
+        assert!(results[0].content.contains("新潟県下越地方"));
+        assert!(results[1].title.contains("熊本県天草・芦北地方"));
+        assert!(results[1].content.contains("熊本県天草・芦北地方"));
     }
 
     #[test]
