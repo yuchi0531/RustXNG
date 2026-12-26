@@ -18,6 +18,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use scraper::Html;
 use serde::{Deserialize, Serialize};
 
+use crate::cache::Cache;
+use crate::network::Network;
 use crate::query::Query;
 use crate::results::{Infobox, SearchResult};
 use crate::settings::{EngineConfig, Settings};
@@ -480,6 +482,11 @@ pub trait Engine: Send + Sync {
         }
     }
 
+    /// Whether `parse` should receive non-2xx responses with this HTTP status.
+    fn accepts_status(&self, _status: u16) -> bool {
+        false
+    }
+
     /// Whether this engine can answer the query at all.
     ///
     /// The default keeps ordinary engines unchanged. Syntax-gated engines can
@@ -502,6 +509,19 @@ pub trait Engine: Send + Sync {
         Err(EngineError::Message(
             "offline engine without a query implementation".into(),
         ))
+    }
+
+    /// Offline search with the instance transport. Engines that fetch remote
+    /// data override this so the instance proxy, host spacing and
+    /// User-Agent apply; plain database engines keep the default.
+    fn search_offline_with(
+        &self,
+        query: &Query,
+        pageno: u32,
+        _network: &Network,
+        _cache: Option<&Cache>,
+    ) -> Result<Vec<EngineItem>, EngineError> {
+        self.search_offline(query, pageno)
     }
 }
 

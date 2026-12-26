@@ -148,24 +148,45 @@ impl Kind {
 /// The kinds a query asks for, most wanted first. The official website is
 /// always included; a repository or paper only when the query names one.
 pub fn kinds_for(query: &str) -> Vec<Kind> {
-    let words: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .map(str::to_string)
-        .collect();
-    let has = |names: &[&str]| words.iter().any(|word| names.contains(&word.as_str()));
+    let lower = query.to_lowercase();
+    // Use ASCII-only word boundaries so Japanese/Korean compounds like "tokioのgithub" match.
+    let has_ascii = |name: &str| {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(name) {
+            let start = from + offset;
+            let end = start + name.len();
+            let left_ok = lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            let right_ok = lower[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if left_ok && right_ok {
+                return true;
+            }
+            from = end;
+        }
+        false
+    };
+    let has_sub = |names: &[&str]| names.iter().any(|name| lower.contains(name));
     let mut kinds = Vec::new();
-    if has(&[
+    if [
         "github",
         "gitlab",
         "codeberg",
         "repo",
         "repository",
         "source",
-    ]) {
+    ]
+    .into_iter()
+    .any(has_ascii)
+        || has_sub(&["リポジトリ", "ソースコード", "깃허브", "저장소"])
+    {
         kinds.push(Kind::Repository);
     }
-    if has(&["arxiv", "paper", "論文"]) {
+    if ["arxiv", "paper"].into_iter().any(has_ascii) || has_sub(&["論文", "논문"]) {
         kinds.push(Kind::Paper);
     }
     kinds.push(Kind::Site);
@@ -185,6 +206,180 @@ pub fn entity_id_of(url: &str) -> Option<String> {
         .or_else(|| path.strip_prefix("/entity/"))?;
     let digits = id.strip_prefix('Q')?;
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
+}
+
+/// Longer suffixes must match before shorter ones such as "ホームページ".
+const SITE_NOISE: &[&str] = &[
+    "公式ウェブサイト",
+    "公式ホームページ",
+    "ホームページ",
+    "公式サイト",
+    "公式ページ",
+    "公式HP",
+    "公式hp",
+    "公式",
+    "料金",
+    "価格",
+    "費用",
+    "値段",
+    "プラン",
+    "手数料",
+    "見積もり",
+    "見積",
+    "無料",
+    "有料",
+    "確定申告",
+    "営業時間",
+    "時刻表",
+    "入園料",
+    "利用料",
+    "運賃",
+    "アクセス",
+    "予約",
+    "地図",
+    "住所",
+    "電話番号",
+    "おすすめ",
+];
+
+const SITE_WORDS: &[&str] = &[
+    "official",
+    "homepage",
+    "website",
+    "pricing",
+    "price",
+    "prices",
+    "cost",
+    "costs",
+    "plan",
+    "plans",
+    "billing",
+    "fee",
+    "fees",
+    "hours",
+    "timetable",
+    "tickets",
+    "admission",
+    "address",
+    "phone",
+];
+
+fn strip_site_noise(mut word: &str) -> &str {
+    while let Some(subject) = SITE_NOISE
+        .iter()
+        .find_map(|suffix| word.strip_suffix(suffix))
+    {
+        word = subject.strip_suffix(['の', 'が', 'は']).unwrap_or(subject);
+    }
+    word
+}
+
+fn official_subject(query: &str) -> (String, bool) {
+    let mut kept = Vec::new();
+    let mut intent = false;
+    let mut after_official = false;
+    for word in query.split_whitespace() {
+        let stripped = strip_site_noise(word);
+        let lower = stripped.to_ascii_lowercase();
+        let site_word = SITE_WORDS.contains(&lower.as_str()) || (after_official && lower == "site");
+        intent |= stripped != word || site_word;
+        after_official = lower == "official";
+        // Product qualifiers alone do not justify a network lookup.
+        if !stripped.is_empty()
+            && !site_word
+            && !matches!(
+                lower.as_str(),
+                "api" | "sdk" | "cli" | "docs" | "documentation"
+            )
+        {
+            kept.push(stripped);
+        }
+    }
+    (kept.join(" "), intent)
+}
+
+/// Returns the entity name without site, pricing, or service qualifiers.
+pub fn official_search_term(query: &str) -> String {
+    official_subject(query).0
+}
+
+/// Checks for a named subject and intent to find official information.
+pub fn wants_official_lookup(query: &str) -> bool {
+    let (term, intent) = official_subject(query);
+    intent && !term.is_empty()
+}
+
+/// The Wikidata `wbsearchentities` API URL for `term` in `language` ("ja",
+/// "en", ...; empty defaults to "en").
+///
+/// How `aggregator.rs` can use this for a Japanese/English official-site
+/// query: call `official_entity_search_url(query, language)`, fetch it, parse
+/// the answer with `parse_wbsearchentities`, turn each candidate into a
+/// `Target::Entity { id, label }` and pass those to `lookup_targets_cached`
+/// with `Kind::Site` to get the P856 official website.
+pub fn wbsearchentities_url(term: &str, language: &str) -> String {
+    let language = if language.is_empty() { "en" } else { language };
+    format!(
+        "https://www.wikidata.org/w/api.php?action=wbsearchentities&search={}&language={}&format=json&type=item&limit=5",
+        crate::engine::util::encode(term),
+        crate::engine::util::encode(language)
+    )
+}
+
+/// Returns the entity-search URL if a subject remains.
+pub fn official_entity_search_url(query: &str, language: &str) -> Option<String> {
+    let term = official_search_term(query);
+    (!term.is_empty()).then(|| wbsearchentities_url(&term, language))
+}
+
+/// Checks that `label` names `term`, allowing CJK compound continuations.
+pub(crate) fn label_matches_term(label: &str, term: &str) -> bool {
+    let label = label.to_lowercase();
+    let term = term.to_lowercase();
+    // Keep hyphenated names intact so a shared prefix cannot identify a different entity.
+    // Japanese compounds ("ソニーグループ") have no separator after the name.
+    let compounds = term.chars().next_back().is_some_and(|c| !c.is_ascii());
+    label.match_indices(&term).any(|(start, _)| {
+        let boundary = |c: char| c.is_whitespace() || "(),（）・".contains(c);
+        label[..start].chars().next_back().is_none_or(boundary)
+            && (compounds
+                || label[start + term.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(boundary))
+    })
+}
+
+/// Candidate `(QID, label)` pairs from a `wbsearchentities` response, at
+/// most `limit`. Only items (`Q...`) are kept, not properties or lexemes.
+pub fn parse_wbsearchentities(json: &serde_json::Value, limit: usize) -> Vec<(String, String)> {
+    let Some(entries) = json.get("search").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    let term = json
+        .pointer("/searchinfo/search")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|term| !term.is_empty());
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let digits = id.strip_prefix('Q')?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let label = entry
+                .get("label")
+                .and_then(|value| value.as_str())
+                .unwrap_or(id);
+            if term.is_some_and(|term| !label_matches_term(label, term)) {
+                return None;
+            }
+            Some((id.to_string(), label.to_string()))
+        })
+        .take(limit)
+        .collect()
 }
 
 /// An entity target for Wikidata official-site lookup: either a Wikipedia
@@ -254,7 +449,7 @@ fn sparql_for_targets(targets: &[Target], kinds: &[Kind]) -> String {
         ),
     };
     format!(
-        "SELECT ?article ?kind ?value WHERE {{ {selector} {} }} LIMIT 60",
+        "SELECT ?article ?kind ?value WHERE {{ {selector} {} }} ORDER BY ?article ?kind ?value LIMIT 60",
         branches.join(" UNION ")
     )
 }
@@ -617,6 +812,7 @@ mod tests {
         assert!(query.contains("<https://ja.wikipedia.org/wiki/%E6%B0%97%E8%B1%A1%E5%BA%81>"));
         assert!(query.contains("<http://www.wikidata.org/entity/Q12345>"));
         assert!(query.contains("BIND(?item AS ?article)"));
+        assert!(query.contains("ORDER BY ?article ?kind ?value LIMIT 60"));
         let json = serde_json::json!({"results": {"bindings": [
             {
                 "article": {"value": "https://www.wikidata.org/entity/Q12345"},
@@ -629,5 +825,150 @@ mod tests {
             found,
             vec![(1, Kind::Site, "https://example.co.jp/".into())]
         );
+    }
+
+    #[test]
+    fn official_site_words_are_stripped_from_the_subject() {
+        assert_eq!(official_search_term("気象庁 公式"), "気象庁");
+        assert_eq!(official_search_term("気象庁公式サイト"), "気象庁");
+        assert_eq!(official_search_term("気象庁 ホームページ"), "気象庁");
+        assert_eq!(official_search_term("npm official site"), "npm");
+        assert_eq!(official_search_term("Rust Official"), "Rust");
+        assert_eq!(official_search_term("npmofficial"), "npmofficial");
+        // "site" alone is a subject word, not noise.
+        assert_eq!(official_search_term("rust site"), "rust site");
+        assert_eq!(official_search_term("公式"), "");
+        assert_eq!(official_search_term("official site"), "");
+    }
+
+    #[test]
+    fn official_subject_preserves_names_and_regional_context() {
+        for (query, expected) in [
+            ("OpenAI API 料金 公式", "OpenAI"),
+            ("OpenAIの料金", "OpenAI"),
+            ("Claude API 料金", "Claude"),
+            ("Supabase 料金 プラン", "Supabase"),
+            ("Stripe 決済 手数料", "Stripe 決済"),
+            ("金沢 兼六園 入園料", "金沢 兼六園"),
+            ("Acme SDK CLI Docs PRICING", "Acme"),
+            ("pricing api", ""),
+        ] {
+            assert_eq!(official_search_term(query), expected, "{query}");
+        }
+        assert_eq!(official_entity_search_url("pricing api", "en"), None);
+        for query in [
+            "capital city",
+            "coffee shop",
+            "planet earth",
+            "unofficial guide",
+            "fastapi",
+            "airfareprices",
+        ] {
+            assert_eq!(official_search_term(query), query);
+            assert!(!wants_official_lookup(query));
+        }
+    }
+
+    #[test]
+    fn japanese_particles_are_removed_only_with_site_suffixes() {
+        for suffix in [
+            "の公式サイト",
+            "公式HP",
+            "の公式hp",
+            "が公式ページ",
+            "は公式ウェブサイト",
+            "の公式ホームページ",
+        ] {
+            assert_eq!(official_search_term(&format!("気象庁{suffix}")), "気象庁");
+        }
+        assert_eq!(official_search_term("東京観光の公式HP"), "東京観光");
+        for plain in ["もののけ", "東京の天気", "もの", "滋賀が", "いろは"] {
+            assert_eq!(official_search_term(plain), plain);
+        }
+    }
+
+    #[test]
+    fn english_site_terms_require_whole_words() {
+        assert_eq!(official_search_term("python official website"), "python");
+        assert_eq!(official_search_term("rust homepage"), "rust");
+        assert_eq!(official_search_term("mywebsite"), "mywebsite");
+    }
+
+    #[test]
+    fn wbsearchentities_url_encodes_term_and_language() {
+        assert_eq!(
+            wbsearchentities_url("npm", "en"),
+            "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=npm&language=en&format=json&type=item&limit=5"
+        );
+        let url = wbsearchentities_url("気象庁", "ja");
+        assert!(url.contains("language=ja"));
+        assert!(url.contains("search=%E6%B0%97%E8%B1%A1%E5%BA%81"));
+        assert_eq!(
+            official_entity_search_url("気象庁 公式", "ja"),
+            Some(wbsearchentities_url("気象庁", "ja"))
+        );
+        assert_eq!(official_entity_search_url("公式", "ja"), None);
+    }
+
+    #[test]
+    fn filters_unrelated_labels_before_limiting_candidates() {
+        let json = serde_json::json!({"searchinfo":{"search":"Vercel"}, "search":[
+            {"id":"Q1","label":"Vercel-Villedieu-le-Camp"},
+            {"id":"Q2","label":"Unrelated agency"},
+            {"id":"Q3","label":"vercel Inc."}
+        ]});
+        assert_eq!(
+            parse_wbsearchentities(&json, 1),
+            [("Q3".into(), "vercel Inc.".into())]
+        );
+        assert!(!label_matches_term("韓国気象庁", "気象庁"));
+        assert!(label_matches_term("気象庁（日本）", "気象庁"));
+        assert!(label_matches_term("ソニーグループ", "ソニー"));
+        assert!(label_matches_term("ソニー・ミュージック", "ソニー"));
+        assert!(!label_matches_term("ソニック", "ソニー"));
+        assert!(!label_matches_term("Vercel-Villedieu-le-Camp", "vercel"));
+    }
+
+    #[test]
+    fn wbsearchentities_answers_yield_item_qids_only() {
+        let json = serde_json::json!({"search": [
+            {"id": "Q8169", "label": "気象庁", "description": "Japan Meteorological Agency"},
+            {"id": "P856", "label": "official website"},
+            {"id": "Q42"},
+            {"id": "Qnotanumber", "label": "bad"}
+        ]});
+        assert_eq!(
+            parse_wbsearchentities(&json, 5),
+            vec![
+                ("Q8169".to_string(), "気象庁".to_string()),
+                ("Q42".to_string(), "Q42".to_string()),
+            ]
+        );
+        assert_eq!(parse_wbsearchentities(&json, 1).len(), 1);
+        assert!(parse_wbsearchentities(&serde_json::json!({}), 5).is_empty());
+        assert!(parse_wbsearchentities(&serde_json::json!({"search": "nope"}), 5).is_empty());
+    }
+
+    #[test]
+    fn kinds_for_matches_cjk_and_compound_repository_terms() {
+        assert_eq!(
+            kinds_for("tokioのgithub"),
+            vec![Kind::Repository, Kind::Site]
+        );
+        assert_eq!(
+            kinds_for("Rustソースコード"),
+            vec![Kind::Repository, Kind::Site]
+        );
+        assert_eq!(
+            kinds_for("러스트 저장소"),
+            vec![Kind::Repository, Kind::Site]
+        );
+        assert_eq!(kinds_for("Transformer論文"), vec![Kind::Paper, Kind::Site]);
+        assert_eq!(kinds_for("rust official site"), vec![Kind::Site]);
+        assert_eq!(
+            official_search_term("unofficial rust guide"),
+            "unofficial rust guide"
+        );
+        assert_eq!(official_search_term("気象庁公式サイト"), "気象庁");
     }
 }

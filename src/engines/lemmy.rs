@@ -5,7 +5,7 @@
 //! `Comments`).
 // engine-id: lemmy
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
@@ -221,15 +221,23 @@ fn iso_date(value: &str) -> String {
 
 /// A pragmatic port of upstream's `markdown_to_text` (markdown-it + html_to_text).
 fn markdown_to_text(value: &str) -> String {
+    static RULES: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+        [
+            (r"!\[([^\]]*)\]\([^)]*\)", "$1"),
+            (r"\[([^\]]*)\]\([^)]*\)", "$1"),
+            (r"(?m)^\s{0,3}(?:#{1,6}\s*|>\s?|[-*+]\s+|\d+\.\s+)", ""),
+        ]
+        .map(|(pattern, replacement)| {
+            (
+                Regex::new(pattern).expect("valid Markdown pattern"),
+                replacement,
+            )
+        })
+    });
+
     let mut text = value.to_string();
-    for (pattern, replacement) in [
-        (r"!\[([^\]]*)\]\([^)]*\)", "$1"),
-        (r"\[([^\]]*)\]\([^)]*\)", "$1"),
-        (r"(?m)^\s{0,3}(?:#{1,6}\s*|>\s?|[-*+]\s+|\d+\.\s+)", ""),
-    ] {
-        if let Ok(regex) = Regex::new(pattern) {
-            text = regex.replace_all(&text, replacement).to_string();
-        }
+    for (regex, replacement) in RULES.iter() {
+        text = regex.replace_all(&text, *replacement).into_owned();
     }
     text = text
         .replace("```", " ")

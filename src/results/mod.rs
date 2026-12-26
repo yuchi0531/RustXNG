@@ -287,7 +287,7 @@ pub struct RankingOptions {
 /// baseline.
 #[derive(Debug, Clone, Copy)]
 pub struct DedupPolicy {
-    /// Strip AMP / mobile / print markers from a URL before comparing it.
+    /// Fold copy markers and known documentation aliases into one key.
     pub url_variants: bool,
     /// Merge same-host results whose title and body are nearly identical.
     pub near_duplicates: bool,
@@ -472,6 +472,10 @@ impl ResultContainer {
                 result.img_src = result.img_src.filter(|url| is_web_url(url));
                 result.thumbnail = result.thumbnail.filter(|url| is_web_url(url));
                 *position = position.saturating_add(1);
+                // Cross-host aliases must not give an excluded source a vote.
+                if !domain_allowed(&result.url, &self.include_domains, &self.exclude_domains) {
+                    return;
+                }
                 result.positions = vec![*position];
                 result.engine = engine_name.to_string();
                 result.engines = vec![engine_name.to_string()];
@@ -541,9 +545,7 @@ impl ResultContainer {
         self.dedup = policy;
     }
 
-    /// Set the domain filter applied when the container closes. Filtering
-    /// there precedes duplicate consolidation, so an excluded copy can
-    /// never absorb and erase an eligible one.
+    /// Sets domain filters before collecting results and merging aliases.
     pub fn set_domain_filter(&mut self, include: &[String], exclude: &[String]) {
         self.include_domains = include.to_vec();
         self.exclude_domains = exclude.to_vec();
@@ -618,9 +620,11 @@ impl ResultContainer {
         self.infoboxes
             .sort_by_key(|infobox| infobox.img_src.is_none());
 
-        let signals = rank::RankingSignals::new(understanding);
+        let signals = rank::RankingSignals::new(query_text, understanding);
         let now = chrono::Utc::now();
-        for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
+        let mut source_ranks = self.source_ranks.iter();
+        self.main.retain_mut(|result| {
+            let ranks = source_ranks.next().expect("one rank list per result");
             // Sum per-engine weights so confirming low-weight sources cannot
             // lower a score and high-weight sources scale linearly instead of
             // multiplying. Identical to `product * n` when every weight is 1.0.
@@ -643,7 +647,7 @@ impl ResultContainer {
                     Priority::Medium => score += weight / (*position as f64),
                 }
             }
-            let (relevance, breakdown) = rank::score_candidate(
+            let (relevance, breakdown, unmatched_mdn) = rank::score_candidate(
                 result,
                 score,
                 query_terms,
@@ -656,10 +660,8 @@ impl ResultContainer {
             result.score = breakdown.total();
             result.score_breakdown = self.explain.then_some(breakdown);
             explain(result, breakdown);
-        }
-
-        self.main
-            .retain(|result| !rank::is_unmatched_mdn_result(result, query_terms));
+            !unmatched_mdn
+        });
 
         // --- near-duplicate consolidation ---
         // The URL key absorbs AMP, mobile and print copies, but the same
@@ -816,19 +818,121 @@ fn is_web_url(value: &str) -> bool {
     }
 }
 
+/// How strongly one spelling of a document is preferred for display when
+/// merged copies keep a single URL: https beats http, the canonical host of
+/// an alias group beats its aliases, and a page format beats a raw text file.
+fn display_preference(url: &str) -> (bool, u8, u8) {
+    let trimmed = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let format = match trimmed.rsplit_once('.') {
+        _ if index_directory(trimmed).is_some() => 1,
+        Some((_, "xml" | "txt")) => 0,
+        Some((_, "html")) => 1,
+        _ => 2,
+    };
+    let host = host_of(url).unwrap_or_default();
+    let path = trimmed
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|start| &rest[start..]))
+        .unwrap_or("");
+    (
+        url.starts_with("https://"),
+        alias_display_rank(&host, path),
+        format,
+    )
+}
+
+/// The RFC number shared by every publisher of one RFC, when the path is an
+/// RFC document (`/rfc/rfc9110.txt`, `/doc/html/rfc9110`, `/html/rfc9110`).
+fn rfc_number(stem: &str) -> Option<&str> {
+    stem.strip_prefix("/doc/html/rfc")
+        .or_else(|| stem.strip_prefix("/html/rfc"))
+        .or_else(|| stem.strip_prefix("/rfc/rfc"))
+        .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The zero-padded PEP number of a PEP path (`/pep-0020`, `/dev/peps/pep-0020`).
+fn pep_number(stem: &str) -> Option<&str> {
+    let number = stem
+        .strip_prefix("/pep-")
+        .or_else(|| stem.strip_prefix("/dev/peps/pep-"))?;
+    (number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
+}
+
+/// The arXiv id of a paper path without its version suffix
+/// (`/abs/1706.03762v2`, `/pdf/1706.03762.pdf`), else `None`.
+fn arxiv_paper(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/abs/").or_else(|| {
+        path.strip_prefix("/pdf/")
+            .map(|id| id.strip_suffix(".pdf").unwrap_or(id))
+    })?;
+    let unversioned = match id.rfind('v') {
+        Some(position) if !id[position + 1..].is_empty() => {
+            if id[position + 1..].bytes().all(|b| b.is_ascii_digit()) {
+                &id[..position]
+            } else {
+                id
+            }
+        }
+        _ => id,
+    };
+    (!unversioned.is_empty()).then_some(unversioned)
+}
+
+/// Where a URL sits inside its canonical-alias group. Merged copies keep the
+/// highest-ranked spelling, so the canonical host beats its alias hosts and an
+/// unversioned abstract page beats the versioned or PDF one.
+fn alias_display_rank(host: &str, path: &str) -> u8 {
+    if host == "docs.kernel.org" {
+        return 3;
+    }
+    let stem = match path.rsplit_once('.') {
+        Some((stem, "html" | "txt" | "xml" | "pdf")) => stem,
+        _ => path,
+    };
+    match host {
+        "rfc-editor.org" | "www.rfc-editor.org" if rfc_number(stem).is_some() => 3,
+        "datatracker.ietf.org"
+        | "www.datatracker.ietf.org"
+        | "tools.ietf.org"
+        | "www.tools.ietf.org"
+        | "ietf.org"
+        | "www.ietf.org"
+            if rfc_number(stem).is_some() =>
+        {
+            1
+        }
+        "peps.python.org" | "www.peps.python.org" if pep_number(stem).is_some() => 3,
+        "python.org" | "www.python.org" if pep_number(stem).is_some() => 1,
+        "doi.org" | "www.doi.org" => 3,
+        "dx.doi.org" | "www.dx.doi.org" => 1,
+        "arxiv.org" | "www.arxiv.org" => {
+            if let Some(id) = path.strip_prefix("/abs/") {
+                if arxiv_paper(path) == Some(id) { 3 } else { 2 }
+            } else if path.starts_with("/pdf/") {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// Merge `other` into `origin`, keeping the richer field of each pair.
 fn merge_result(origin: &mut SearchResult, other: &SearchResult) {
-    // Only upgrade to an HTTPS spelling that an engine actually returned.
-    // MCP authorization still uses the exact final URL; no caller-provided
-    // scheme substitution is accepted.
-    if origin.url.starts_with("http://") && other.url.starts_with("https://") {
-        origin.url = other.url.clone();
-    }
     if !origin.engines.contains(&other.engine) {
         origin.engines.push(other.engine.clone());
     }
     if (origin.title.is_empty() || origin.title == origin.url) && !other.title.is_empty() {
         origin.title = other.title.clone();
+    }
+    // MCP authorization requires an exact URL returned by an engine.
+    if origin.url != other.url && display_preference(&other.url) > display_preference(&origin.url) {
+        origin.url.clone_from(&other.url);
     }
     if origin.content.chars().count() < other.content.chars().count() {
         origin.content = other.content.clone();
@@ -944,6 +1048,7 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
     // なので、ペア比較をバケツ内に限定して入力サイズに対してほぼ線形にする。
     // （バケツをまたぐ全ペア比較は、エンジンが返す件数の2乗に比例する。）
     let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut cached_grams: Vec<Option<Option<Vec<u128>>>> = Vec::new();
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let cand_norm = normalize_title_for_dedup(&candidate.title);
@@ -951,9 +1056,11 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
         // 統合せず、そのまま残す。
         if cand_norm.is_empty() {
             keep.push(candidate);
+            cached_grams.push(None);
             continue 'outer;
         }
         let cand_nums = title_numbers(&candidate.title);
+        let mut candidate_grams: Option<Option<Vec<u128>>> = None;
         if let Some(indices) = buckets.get(&cand_norm) {
             for &index in indices {
                 let existing = &mut keep[index];
@@ -963,31 +1070,32 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
                 if content_host(&existing.url) == content_host(&candidate.url) {
                     continue;
                 }
-                let ex_norm = normalize_title_for_dedup(&existing.title);
-                if ex_norm != cand_norm {
-                    continue;
-                }
                 if title_numbers(&existing.title) != cand_nums {
                     continue; // 数字が違う = 別の記事（版番号・CVE 番号が違う）
                 }
                 // Guard against collapsing distinct pages that share a generic
                 // title across hosts (e.g. two vendors' "料金プラン" pages).
-                if let (Some(existing_grams), Some(candidate_grams)) = (
-                    body_grams(&existing.content),
-                    body_grams(&candidate.content),
-                ) {
-                    let overlap = existing_grams.intersection(&candidate_grams).count();
-                    let dice = 2.0 * overlap as f64
-                        / (existing_grams.len() + candidate_grams.len()) as f64;
-                    if dice < 0.2 {
-                        continue;
+                let existing_g =
+                    cached_grams[index].get_or_insert_with(|| body_grams(&existing.content));
+                let candidate_g =
+                    candidate_grams.get_or_insert_with(|| body_grams(&candidate.content));
+                match (existing_g.as_deref(), candidate_g.as_deref()) {
+                    (Some(eg), Some(cg)) => {
+                        let overlap = sorted_intersection_count(eg, cg);
+                        let dice = 2.0 * overlap as f64 / (eg.len() + cg.len()) as f64;
+                        if dice < 0.2 {
+                            continue;
+                        }
                     }
+                    _ if is_generic_dedup_title(&cand_norm) => continue,
+                    _ => {}
                 }
                 if candidate.score > existing.score {
                     // より強い結果を構造体ごと代表にする。フィールド単位の交換だと
                     // published_date・thumbnail・metadata などが敗者側のまま残る。
                     // 正規化タイトルは一致済みなのでバケツの所属は変わらない。
                     std::mem::swap(existing, &mut candidate);
+                    std::mem::swap(&mut cached_grams[index], &mut candidate_grams);
                 }
                 // 転載として統合する。吸収された側（交換済みなら常に candidate）の
                 // 出所を merged_sources に記録する（代表自身を指す項目は残さない）。
@@ -1012,6 +1120,7 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
         }
         let index = keep.len();
         keep.push(candidate);
+        cached_grams.push(candidate_grams);
         buckets.entry(cand_norm).or_default().push(index);
     }
     *results = keep;
@@ -1035,7 +1144,7 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
     // 4-gram 集合は組み立てが重いため、同じバケツで初めて必要になった
     // 結果に対してだけ遅延構築する。
     let mut buckets: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    let mut grams: Vec<Option<BTreeSet<String>>> = Vec::new();
+    let mut grams: Vec<Option<Vec<u128>>> = Vec::new();
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let candidate_host = content_host(&candidate.url);
@@ -1045,60 +1154,59 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
             grams.push(None);
             continue 'outer;
         }
-        let Some(candidate_grams) = body_grams(&candidate.content) else {
-            keep.push(candidate);
-            grams.push(None);
-            continue 'outer;
-        };
         let key = (candidate_host, candidate_title);
+        // Build 4-grams lazily only when another item shares the same (host, title) bucket.
+        let mut candidate_grams: Option<Vec<u128>> = None;
         if let Some(indices) = buckets.get(&key) {
-            for &index in indices {
-                let existing = &mut keep[index];
-                if grams[index].is_none() {
-                    grams[index] = body_grams(&existing.content);
-                }
-                let Some(existing_grams) = &grams[index] else {
-                    continue;
-                };
-                let overlap = existing_grams.intersection(&candidate_grams).count();
-                let dice =
-                    2.0 * overlap as f64 / (existing_grams.len() + candidate_grams.len()) as f64;
-                if dice < 0.9 {
-                    continue;
-                }
-                // Keep the stronger result as the representative and record where
-                // the absorbed copy came from, the same way distillation does.
-                // Swapping the whole struct keeps the winner's metadata; a
-                // field-wise swap would leave the loser's dates and thumbnails.
-                if candidate.score > existing.score {
-                    std::mem::swap(existing, &mut candidate);
-                    // 代表が candidate の本文を引き継いだので、4-gram も
-                    // そちらに合わせる（統合条件上 host と正規化タイトルは
-                    // 一致済みで、バケツの所属は変わらない）。
-                    grams[index] = Some(candidate_grams.clone());
-                }
-                let absorbed = format!("{} | {}", candidate.title, candidate.url);
-                existing.merged_sources.push(absorbed);
-                for source in candidate.merged_sources.drain(..) {
-                    if !existing.merged_sources.contains(&source) {
-                        existing.merged_sources.push(source);
+            if let Some(built) = body_grams(&candidate.content) {
+                for &index in indices {
+                    let existing = &mut keep[index];
+                    if grams[index].is_none() {
+                        grams[index] = body_grams(&existing.content);
                     }
-                }
-                // engines / positions は並行配列: 新しく加わる engine の分だけ
-                // 対応する position を足す。
-                let positions = std::mem::take(&mut candidate.positions);
-                for (engine, position) in candidate.engines.drain(..).zip(positions) {
-                    if !existing.engines.contains(&engine) {
-                        existing.engines.push(engine);
-                        existing.positions.push(position);
+                    let Some(existing_grams) = &grams[index] else {
+                        continue;
+                    };
+                    let overlap = sorted_intersection_count(existing_grams, &built);
+                    let dice = 2.0 * overlap as f64 / (existing_grams.len() + built.len()) as f64;
+                    if dice < 0.9 {
+                        continue;
                     }
+                    // Keep the stronger result as the representative and record where
+                    // the absorbed copy came from, the same way distillation does.
+                    // Swapping the whole struct keeps the winner's metadata; a
+                    // field-wise swap would leave the loser's dates and thumbnails.
+                    if candidate.score > existing.score {
+                        std::mem::swap(existing, &mut candidate);
+                        // 代表が candidate の本文を引き継いだので、4-gram も
+                        // そちらに合わせる（統合条件上 host と正規化タイトルは
+                        // 一致済みで、バケツの所属は変わらない）。
+                        grams[index] = Some(built.clone());
+                    }
+                    let absorbed = format!("{} | {}", candidate.title, candidate.url);
+                    existing.merged_sources.push(absorbed);
+                    for source in candidate.merged_sources.drain(..) {
+                        if !existing.merged_sources.contains(&source) {
+                            existing.merged_sources.push(source);
+                        }
+                    }
+                    // engines / positions は並行配列: 新しく加わる engine の分だけ
+                    // 対応する position を足す。
+                    let positions = std::mem::take(&mut candidate.positions);
+                    for (engine, position) in candidate.engines.drain(..).zip(positions) {
+                        if !existing.engines.contains(&engine) {
+                            existing.engines.push(engine);
+                            existing.positions.push(position);
+                        }
+                    }
+                    continue 'outer;
                 }
-                continue 'outer;
+                candidate_grams = Some(built);
             }
         }
         let index = keep.len();
         keep.push(candidate);
-        grams.push(Some(candidate_grams));
+        grams.push(candidate_grams);
         buckets.entry(key).or_default().push(index);
     }
     *results = keep;
@@ -1125,28 +1233,127 @@ fn content_host(url: &str) -> String {
     host
 }
 
-/// Character 4-grams of a snippet, or None when it is too short to compare.
+/// Rejects cross-host title-only merges for generic page labels when bodies are too short.
+fn is_generic_dedup_title(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "pricing"
+            | "plans"
+            | "pricingplans"
+            | "price"
+            | "documentation"
+            | "docs"
+            | "overview"
+            | "home"
+            | "homepage"
+            | "login"
+            | "signin"
+            | "signup"
+            | "quickstart"
+            | "gettingstarted"
+            | "faq"
+            | "about"
+            | "contact"
+            | "support"
+            | "blog"
+            | "news"
+            | "料金"
+            | "料金プラン"
+            | "価格"
+            | "ドキュメント"
+            | "概要"
+            | "ホーム"
+            | "ログイン"
+            | "よくある質問"
+            | "お問い合わせ"
+            | "サポート"
+            | "ニュース"
+            | "ブログ"
+            | "가격"
+            | "요금"
+            | "요금제"
+            | "문서"
+            | "개요"
+            | "홈"
+            | "로그인"
+    )
+}
+
+/// Counts shared elements between two sorted, deduplicated slices in O(n + m).
+fn sorted_intersection_count(left: &[u128], right: &[u128]) -> usize {
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                count += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Character 4-grams of a snippet packed losslessly into 84-bit keys.
 ///
-/// A short snippet is too generic to prove that two pages are the same, so
-/// merging stops there. Four-character shingles work for space-delimited and
-/// CJK text alike.
-fn body_grams(content: &str) -> Option<BTreeSet<String>> {
+/// Four Unicode scalar values (<= 21 bits each) fit exactly in one `u128`,
+/// avoiding per-shingle `String` allocations while preserving exact equality.
+fn body_grams(content: &str) -> Option<Vec<u128>> {
     const MIN_CHARS: usize = 80;
     const GRAM: usize = 4;
-    let normalized: Vec<char> = content
+    const MASK: u128 = (1 << (21 * GRAM)) - 1;
+
+    fn sorted<T: Ord>(mut keys: Vec<T>) -> Option<Vec<T>> {
+        if keys.len() < MIN_CHARS - GRAM + 1 {
+            return None;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Some(keys)
+    }
+
+    let capacity = content.len().min(1024);
+    if content.is_ascii() {
+        if content.len() < MIN_CHARS {
+            return None;
+        }
+        let mut bytes = content
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|b| b.to_ascii_lowercase());
+        let mut key = u32::from_be_bytes([0, bytes.next()?, bytes.next()?, bytes.next()?]);
+        let mut keys = Vec::with_capacity(capacity);
+        for byte in bytes {
+            key = (key << 8) | u32::from(byte);
+            keys.push(key);
+        }
+        // Big-endian ASCII keys sort in Unicode order. Widen only the unique grams.
+        return Some(
+            sorted(keys)?
+                .into_iter()
+                .map(|key| {
+                    let [a, b, c, d] = key.to_be_bytes().map(u128::from);
+                    (a << 63) | (b << 42) | (c << 21) | d
+                })
+                .collect(),
+        );
+    }
+    let mut normalized = content
         .chars()
         .filter(|character| character.is_alphanumeric())
-        .flat_map(|character| character.to_lowercase())
-        .collect();
-    if normalized.len() < MIN_CHARS {
-        return None;
+        .flat_map(char::to_lowercase);
+    let mut key = 0_u128;
+    for _ in 1..GRAM {
+        key = (key << 21) | u128::from(normalized.next()?);
     }
-    Some(
-        normalized
-            .windows(GRAM)
-            .map(|window| window.iter().collect())
-            .collect(),
-    )
+    let mut keys = Vec::with_capacity(capacity);
+    normalized.for_each(|character| {
+        key = ((key << 21) | u128::from(character)) & MASK;
+        keys.push(key);
+    });
+    sorted(keys)
 }
 
 /// Search engines wrap outbound links in their own redirector
@@ -1210,23 +1417,41 @@ pub fn host_of(url: &str) -> Option<String> {
 
 /// Whether [host] is [domain] itself or one of its subdomains.
 pub fn domain_matches(host: &str, domain: &str) -> bool {
-    let domain = normalize_domain(domain);
-    !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    let stripped = strip_domain_wrapper(domain);
+    if stripped.is_empty() {
+        return false;
+    }
+    let normalized: std::borrow::Cow<'_, str> = if stripped
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        std::borrow::Cow::Borrowed(stripped)
+    } else {
+        std::borrow::Cow::Owned(stripped.to_lowercase())
+    };
+    host.strip_suffix(normalized.as_ref())
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
 }
 
-pub(crate) fn normalize_domain(domain: &str) -> String {
-    domain
+fn strip_domain_wrapper(domain: &str) -> &str {
+    let domain = domain
         .trim()
         .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or(domain)
-        .split(':')
-        .next()
-        .unwrap_or(domain)
-        .trim_start_matches("www.")
-        .to_lowercase()
+        .trim_start_matches("https://");
+    let domain = domain.split('/').next().unwrap_or(domain);
+    let domain = domain.split(':').next().unwrap_or(domain);
+    domain.trim_start_matches("www.")
+}
+
+fn domain_allowed(url: &str, include: &[String], exclude: &[String]) -> bool {
+    if include.is_empty() && exclude.is_empty() {
+        return true;
+    }
+    let Some(host) = host_of(url) else {
+        return include.is_empty();
+    };
+    let matches = |domain: &String| domain_matches(&host, domain);
+    (include.is_empty() || include.iter().any(matches)) && !exclude.iter().any(matches)
 }
 
 /// Apply the optional agent-facing result filters.
@@ -1236,23 +1461,8 @@ pub fn filter_results(
     exclude_domains: &[String],
     max_results: Option<usize>,
 ) {
-    if !include_domains.is_empty() {
-        results.retain(|result| {
-            host_of(&result.url).is_some_and(|host| {
-                include_domains
-                    .iter()
-                    .any(|domain| domain_matches(&host, domain))
-            })
-        });
-    }
-    if !exclude_domains.is_empty() {
-        results.retain(|result| {
-            host_of(&result.url).is_none_or(|host| {
-                !exclude_domains
-                    .iter()
-                    .any(|domain| domain_matches(&host, domain))
-            })
-        });
+    if !include_domains.is_empty() || !exclude_domains.is_empty() {
+        results.retain(|result| domain_allowed(&result.url, include_domains, exclude_domains));
     }
     if let Some(limit) = max_results {
         results.truncate(limit.max(1));
@@ -1292,10 +1502,14 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
     };
     parsed.set_fragment(None);
     let _ = parsed.set_scheme("https");
-    let host = parsed.host_str().unwrap_or_default().to_lowercase();
+    let mut host = parsed.host_str().unwrap_or_default().to_lowercase();
     let wiki_title = host.ends_with(".wikipedia.org") && parsed.path().starts_with("/wiki/");
     if strip_variants {
         strip_copy_markers(&mut parsed, !wiki_title);
+    }
+    let mut path = normalize_percent_hex(parsed.path().trim_end_matches('/'));
+    if strip_variants {
+        normalize_document_key(&mut host, &mut path);
     }
     // `port()` keeps an explicit port unless it is the default for the current
     // scheme, and `set_scheme` does not renormalise, so compare explicitly.
@@ -1303,7 +1517,6 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
         Some(port) => format!("{host}:{port}"),
         None => host,
     };
-    let path = normalize_percent_hex(parsed.path().trim_end_matches('/'));
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
     for (key, value) in parsed.query_pairs() {
         if is_tracking_param(&key) {
@@ -1327,6 +1540,92 @@ fn dedup_key_with(url: &str, strip_variants: bool) -> String {
             format!("?{query}")
         }
     )
+}
+
+fn index_directory(path: &str) -> Option<&str> {
+    let (directory, file) = path.rsplit_once('/')?;
+    (file.eq_ignore_ascii_case("index.html") || file.eq_ignore_ascii_case("index.htm"))
+        .then_some(directory)
+}
+
+fn normalize_document_key(host: &mut String, path: &mut String) {
+    if let Some(directory) = index_directory(path) {
+        path.truncate(directory.len());
+    }
+    match host.as_str() {
+        // Every publisher of one RFC serves the same document, so their keys
+        // fold onto the preferred spelling at rfc-editor.org.
+        "rfc-editor.org"
+        | "www.rfc-editor.org"
+        | "datatracker.ietf.org"
+        | "www.datatracker.ietf.org"
+        | "tools.ietf.org"
+        | "www.tools.ietf.org"
+        | "ietf.org"
+        | "www.ietf.org" => {
+            let stem = match path.rsplit_once('.') {
+                Some((stem, "html" | "txt" | "xml")) => stem,
+                _ => path.as_str(),
+            };
+            if let Some(number) = rfc_number(stem) {
+                *path = format!("/rfc/rfc{number}");
+                *host = "rfc-editor.org".into();
+            }
+        }
+        // PEPs moved from python.org/dev/peps to their own host.
+        "peps.python.org" | "www.peps.python.org" | "python.org" | "www.python.org" => {
+            if let Some(number) = pep_number(path) {
+                *path = format!("/pep-{number}");
+                *host = "peps.python.org".into();
+            }
+        }
+        // A paper's abstract, its versioned abstract and its PDF are one page.
+        "arxiv.org" | "www.arxiv.org" => {
+            *host = "arxiv.org".into();
+            if let Some(id) = arxiv_paper(path) {
+                *path = format!("/abs/{id}");
+            }
+        }
+        // dx.doi.org is the historic resolver alias of doi.org.
+        "doi.org" | "www.doi.org" | "dx.doi.org" | "www.dx.doi.org" => {
+            *host = "doi.org".into();
+        }
+        // A GitHub repo root is case-insensitive upstream; deeper paths are not.
+        "github.com" | "www.github.com" => {
+            let rest = path.strip_prefix('/').unwrap_or_default();
+            if let Some((owner, repo)) = rest.split_once('/')
+                && !owner.is_empty()
+                && !repo.is_empty()
+                && !repo.contains('/')
+            {
+                *host = "github.com".into();
+                path.make_ascii_lowercase();
+            }
+        }
+        "kernel.org" | "www.kernel.org" => {
+            const PREFIX: &str = "/doc/html/latest";
+            if path
+                .strip_prefix(PREFIX)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
+                path.replace_range(..PREFIX.len(), "");
+                *host = "docs.kernel.org".into();
+            }
+        }
+        "docs.kernel.org" => {}
+        _ if host.starts_with("docs.")
+            || host.starts_with("doc.")
+            || host.ends_with(".readthedocs.io")
+            || host.ends_with(".readthedocs.org")
+            || matches!(host.as_str(), "sphinx-doc.org" | "www.sphinx-doc.org") =>
+        {
+            // Numeric releases and language directories identify separate manuals.
+            if path == "/en/latest" || path.starts_with("/en/latest/") {
+                path.replace_range(.."/en/latest".len(), "/en/stable");
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Uppercase `%xx` hex escapes so cross-provider Japanese URLs share one dedup key.
@@ -1467,6 +1766,10 @@ pub fn is_tracking_param(key: &str) -> bool {
                 | "oly_enc_id"
                 | "s_cid"
                 | "spm"
+                | "si"
+                | "ref"
+                | "trk"
+                | "srsltid"
                 | "ref_src"
                 | "ref_url"
                 | "cmpid"
@@ -1503,12 +1806,317 @@ mod tests {
     }
 
     #[test]
+    fn wikipedia_merges_prefer_https_in_either_order() {
+        let http = "http://en.wikipedia.org/wiki/TCP/IP";
+        let https = "https://en.wikipedia.org/wiki/TCP/IP";
+        for (first, second) in [(http, https), (https, http)] {
+            let mut container = ResultContainer::new();
+            container.extend("a", 1.0, vec![result(first, "TCP/IP")]);
+            container.extend("b", 1.0, vec![result(second, "TCP/IP")]);
+            let hits = container.main_results();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].url, https);
+            assert_eq!(hits[0].engines.len(), 2);
+        }
+    }
+
+    #[test]
     fn duplicate_urls_are_merged() {
         let mut container = ResultContainer::new();
         container.extend("a", 1.0, vec![result("https://example.com/x", "one")]);
         container.extend("b", 1.0, vec![result("http://example.com/x#anchor", "one")]);
         assert_eq!(container.main_results().len(), 1);
         assert_eq!(container.main_results()[0].engines.len(), 2);
+    }
+
+    #[test]
+    fn document_variants_share_votes_and_keep_a_returned_url_in_either_order() {
+        for (alias, preferred) in [
+            (
+                "https://www.rfc-editor.org/rfc/rfc9110.txt",
+                "https://rfc-editor.org/rfc/rfc9110.html",
+            ),
+            (
+                "https://rfc-editor.org/rfc/rfc9110.xml#section-2",
+                "https://www.rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "https://rfc-editor.org/rfc/rfc9110.html",
+                "https://rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "https://www.kernel.org/doc/html/latest/admin-guide/index.html",
+                "https://docs.kernel.org/admin-guide/index.html",
+            ),
+            (
+                "https://kernel.org/doc/html/latest/",
+                "https://docs.kernel.org/",
+            ),
+        ] {
+            assert_eq!(dedup_key(alias), dedup_key(preferred));
+            assert_ne!(
+                dedup_key_with(alias, false),
+                dedup_key_with(preferred, false)
+            );
+            for [first, second] in [[alias, preferred], [preferred, alias]] {
+                let mut container = ResultContainer::new();
+                container.extend(
+                    "a",
+                    1.0,
+                    vec![result(first, "First"), result(second, "Copy")],
+                );
+                container.extend("b", 1.0, vec![result(second, "Second")]);
+                container.close(|_| 1.0, &[], 0.0, "", 0.0);
+                let [hit] = container.ordered() else {
+                    panic!("unmerged: {first}, {second}")
+                };
+                assert_eq!(hit.url, preferred);
+                assert_eq!(hit.engines, ["a", "b"]);
+                assert_eq!(hit.positions, [1, 1]);
+                assert_eq!(hit.score, 4.0);
+            }
+        }
+    }
+
+    #[test]
+    fn english_manual_aliases_merge_only_for_the_same_page() {
+        for host in [
+            "docs.python.org",
+            "project.readthedocs.io",
+            "docs.example.org",
+        ] {
+            let mut container = ResultContainer::new();
+            for (engine, path) in [
+                ("a", "en/latest/library.html"),
+                ("b", "en/stable/library.html"),
+                ("c", "en/latest/tutorial.html"),
+                ("d", "ja/stable/library.html"),
+                ("e", "3.11/library.html"),
+                ("f", "3.12/library.html"),
+            ] {
+                container.extend(
+                    engine,
+                    1.0,
+                    vec![result(&format!("https://{host}/{path}"), "Manual")],
+                );
+            }
+            container.close(|_| 1.0, &[], 0.0, "", 0.0);
+            assert_eq!(container.ordered().len(), 5);
+            assert_eq!(container.ordered()[0].engines, ["a", "b"]);
+        }
+    }
+
+    #[test]
+    fn document_keys_preserve_unrelated_paths_editions_and_queries() {
+        for (left, right) in [
+            (
+                "rfc-editor.org/rfc/rfc9110.txt",
+                "rfc-editor.org/rfc/rfc9111.xml",
+            ),
+            (
+                "rfc-editor.org/rfc/rfc9110.pdf",
+                "rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "rfc-editor.org/rfc/rfcindex.xml",
+                "rfc-editor.org/rfc/rfcindex",
+            ),
+            ("example.org/rfc/rfc9110.txt", "example.org/rfc/rfc9110"),
+            ("docs.kernel.org/a", "kernel.org/doc/html/6.1/a"),
+            ("docs.kernel.org/a", "kernel.org/doc/html/latest/b"),
+            (
+                "docs.kernel.org/a",
+                "kernel.org/doc/html/latest/a?edition=2",
+            ),
+            ("docs.kernel.org/a", "kernel.org/doc/html/latest-dev/a"),
+            ("docs.kernel.org/a", "kernel.org:8443/doc/html/latest/a"),
+            ("docs.python.org/en/latest/a", "docs.python.org/en/stable/b"),
+            ("example.org/en/latest/news", "example.org/en/stable/news"),
+        ] {
+            assert_ne!(
+                dedup_key(&format!("https://{left}")),
+                dedup_key(&format!("https://{right}")),
+                "{left} / {right}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_document_aliases_share_votes_and_prefer_the_canonical_spelling() {
+        for (alias, preferred) in [
+            (
+                "https://datatracker.ietf.org/doc/html/rfc9110",
+                "https://www.rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "https://tools.ietf.org/html/rfc9110.txt",
+                "https://www.rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "https://www.ietf.org/rfc/rfc9110.txt",
+                "https://www.rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "https://www.python.org/dev/peps/pep-0020/",
+                "https://peps.python.org/pep-0020/",
+            ),
+            (
+                "https://arxiv.org/pdf/1706.03762",
+                "https://arxiv.org/abs/1706.03762",
+            ),
+            (
+                "https://arxiv.org/pdf/1706.03762v2.pdf",
+                "https://arxiv.org/abs/1706.03762",
+            ),
+            (
+                "https://arxiv.org/abs/1706.03762v2",
+                "https://arxiv.org/abs/1706.03762",
+            ),
+            (
+                "https://arxiv.org/pdf/hep-ex/9901001",
+                "https://arxiv.org/abs/hep-ex/9901001",
+            ),
+            (
+                "https://dx.doi.org/10.1000/xyz123",
+                "https://doi.org/10.1000/xyz123",
+            ),
+        ] {
+            assert_eq!(dedup_key(alias), dedup_key(preferred), "{alias}");
+            assert_ne!(
+                dedup_key_with(alias, false),
+                dedup_key_with(preferred, false),
+                "alias folding follows DedupPolicy.url_variants"
+            );
+            for [first, second] in [[alias, preferred], [preferred, alias]] {
+                let mut container = ResultContainer::new();
+                container.extend(
+                    "a",
+                    1.0,
+                    vec![result(first, "First"), result(second, "Copy")],
+                );
+                container.extend("b", 1.0, vec![result(second, "Second")]);
+                container.close(|_| 1.0, &[], 0.0, "", 0.0);
+                let [hit] = container.ordered() else {
+                    panic!("unmerged: {first}, {second}")
+                };
+                assert_eq!(hit.url, preferred, "{first} / {second}");
+                assert_eq!(hit.engines, ["a", "b"]);
+                assert_eq!(hit.positions, [1, 1]);
+                assert_eq!(hit.score, 4.0);
+            }
+        }
+    }
+
+    #[test]
+    fn github_repo_roots_merge_across_owner_case() {
+        let upper = "https://github.com/Tokio-RS/Tokio";
+        let lower = "https://github.com/tokio-rs/tokio";
+        assert_eq!(dedup_key(upper), dedup_key(lower));
+        assert_ne!(dedup_key_with(upper, false), dedup_key_with(lower, false));
+        for [first, second] in [[upper, lower], [lower, upper]] {
+            let mut container = ResultContainer::new();
+            container.extend("a", 1.0, vec![result(first, "First")]);
+            container.extend("b", 1.0, vec![result(second, "Second")]);
+            container.close(|_| 1.0, &[], 0.0, "", 0.0);
+            let [hit] = container.ordered() else {
+                panic!("unmerged: {first}, {second}")
+            };
+            assert_eq!(hit.engines, ["a", "b"]);
+            // Case is not a display preference: the first spelling is kept.
+            assert_eq!(hit.url, first);
+        }
+    }
+
+    #[test]
+    fn document_aliases_keep_distinct_documents_apart() {
+        for (left, right) in [
+            (
+                "https://datatracker.ietf.org/doc/html/rfc9110",
+                "https://datatracker.ietf.org/doc/html/rfc9111",
+            ),
+            (
+                "https://www.rfc-editor.org/rfc/rfc9110",
+                "https://www.rfc-editor.org/info/rfc9101",
+            ),
+            (
+                "https://tools.ietf.org/html/rfc9110",
+                "https://tools.ietf.org/id/draft-ietf-httpbis-semantics",
+            ),
+            (
+                "https://www.ietf.org/rfc/rfc9110.txt",
+                "https://www.ietf.org/standards/",
+            ),
+            (
+                "https://peps.python.org/pep-0020/",
+                "https://peps.python.org/pep-0021/",
+            ),
+            (
+                "https://www.python.org/dev/peps/pep-0020/",
+                "https://www.python.org/downloads/",
+            ),
+            (
+                "https://arxiv.org/abs/1706.03762",
+                "https://arxiv.org/abs/1706.03763",
+            ),
+            (
+                "https://arxiv.org/abs/hep-ex/9901001",
+                "https://arxiv.org/abs/hep-ex/9901002",
+            ),
+            (
+                "https://doi.org/10.1000/xyz123",
+                "https://doi.org/10.1000/abc456",
+            ),
+            (
+                "https://github.com/tokio-rs/tokio",
+                "https://github.com/tokio-rs/tokio-util",
+            ),
+            (
+                "https://github.com/tokio-rs/tokio",
+                "https://github.com/tokio-rs/tokio/issues/4941",
+            ),
+        ] {
+            assert_ne!(dedup_key(left), dedup_key(right), "{left} / {right}");
+        }
+    }
+
+    #[test]
+    fn excluded_alias_hosts_do_not_donate_votes() {
+        for (excluded, allowed) in [
+            (
+                "https://datatracker.ietf.org/doc/html/rfc9110",
+                "https://www.rfc-editor.org/rfc/rfc9110",
+            ),
+            (
+                "https://dx.doi.org/10.1000/xyz123",
+                "https://doi.org/10.1000/xyz123",
+            ),
+        ] {
+            let host = host_of(excluded).expect("the excluded URL has a host");
+            let mut container = ResultContainer::new();
+            container.set_domain_filter(&[], &[host]);
+            container.extend("a", 1.0, vec![result(allowed, "Doc")]);
+            container.extend("b", 1.0, vec![result(excluded, "Doc")]);
+            container.close(|_| 1.0, &[], 0.0, "", 0.0);
+            let hit = &container.ordered()[0];
+            assert_eq!(hit.url, allowed);
+            assert_eq!(hit.engines, ["a"]);
+        }
+    }
+
+    #[test]
+    fn excluded_kernel_alias_does_not_absorb_an_eligible_vote() {
+        let mut container = ResultContainer::new();
+        container.set_domain_filter(&[], &["docs.kernel.org".into()]);
+        let allowed = "https://kernel.org/doc/html/latest/admin-guide/";
+        container.extend("a", 1.0, vec![result(allowed, "Guide")]);
+        container.extend(
+            "b",
+            1.0,
+            vec![result("https://docs.kernel.org/admin-guide/", "Guide")],
+        );
+        container.close(|_| 1.0, &[], 0.0, "", 0.0);
+        assert_eq!(container.ordered()[0].url, allowed);
+        assert_eq!(container.ordered()[0].engines, ["a"]);
     }
 
     #[test]
@@ -1719,6 +2327,17 @@ mod tests {
             Some("https://example.com/image.png")
         );
         assert_eq!(container.infoboxes[0].url.as_deref(), Some("/reference"));
+    }
+
+    #[test]
+    fn share_and_referrer_parameters_are_tracking() {
+        for key in ["si", "ref", "trk", "srsltid", "SI"] {
+            assert!(is_tracking_param(key), "{key}");
+        }
+        assert_eq!(
+            dedup_key("https://example.com/a?si=x&srsltid=y&trk=z&ref=w&id=1"),
+            dedup_key("https://example.com/a?id=1")
+        );
     }
 
     #[test]
@@ -1987,6 +2606,32 @@ mod tests {
                 container.main_results()[0].url,
                 "https://github.com/trending"
             );
+        }
+    }
+
+    #[test]
+    fn localized_doc_pages_keep_the_https_spelling_in_either_order() {
+        for (http, https) in [
+            (
+                "http://developer.mozilla.org/ko/docs/Web/JavaScript",
+                "https://developer.mozilla.org/ko/docs/Web/JavaScript",
+            ),
+            (
+                "http://git-scm.com/book/ja/v2/appendix/genealogy-of-dts",
+                "https://git-scm.com/book/ja/v2/appendix/genealogy-of-dts",
+            ),
+            (
+                "http://git-scm.com/book/ja/v2/?utm_source=feed",
+                "https://git-scm.com/book/ja/v2/",
+            ),
+        ] {
+            for [first, second] in [[http, https], [https, http]] {
+                let mut container = ResultContainer::new();
+                container.extend("a", 1.0, vec![result(first, "page")]);
+                container.extend("b", 1.0, vec![result(second, "page")]);
+                assert_eq!(container.main_results().len(), 1, "{first}");
+                assert_eq!(container.main_results()[0].url, https, "{first}");
+            }
         }
     }
 
@@ -2347,6 +2992,39 @@ mod tests {
     }
 
     #[test]
+    fn directory_indexes_share_votes_and_prefer_the_directory_url() {
+        let directory = "https://doc.rust-lang.org/std/vec";
+        let index = format!("{directory}/index.html");
+        let mut container = ResultContainer::new();
+        container.extend("a", 1.0, vec![result(&index, "vec")]);
+        container.extend("b", 1.0, vec![result(directory, "vec")]);
+        container.extend("c", 1.0, vec![result(&format!("{directory}/"), "vec")]);
+        assert_eq!(container.main_results().len(), 1);
+        assert_eq!(container.main_results()[0].engines, ["a", "b", "c"]);
+        assert_eq!(container.main_results()[0].url, directory);
+        assert_eq!(
+            dedup_key(&format!("{directory}/INDEX.HTM")),
+            dedup_key(directory)
+        );
+        assert_eq!(
+            dedup_key("https://e.test/index.html"),
+            dedup_key("https://e.test/")
+        );
+        assert_eq!(
+            dedup_key(&format!("{index}?page=2")),
+            "doc.rust-lang.org/std/vec?page=2"
+        );
+        let mut baseline = ResultContainer::new();
+        baseline.set_dedup(DedupPolicy {
+            url_variants: false,
+            ..Default::default()
+        });
+        baseline.extend("a", 1.0, vec![result(&index, "vec")]);
+        baseline.extend("b", 1.0, vec![result(directory, "vec")]);
+        assert_eq!(baseline.main_results().len(), 2);
+    }
+
+    #[test]
     fn copy_variants_merge_while_collecting() {
         let mut container = ResultContainer::new();
         container.extend("a", 1.0, vec![result("https://e.test/a", "page")]);
@@ -2678,5 +3356,94 @@ mod tests {
             dedup_key("https://example.jp/docs/%e6%9d%b1%e4%ba%ac"),
             dedup_key("https://example.jp/docs/%E6%9D%B1%E4%BA%AC")
         );
+    }
+
+    #[test]
+    fn distill_transfers_keeps_short_generic_titles_across_hosts_separate() {
+        let mut a = SearchResult::new("https://vendor-a.test/pricing", "料金プラン");
+        a.content = "A社プラン詳細".to_string();
+        let mut b = SearchResult::new("https://vendor-b.test/pricing", "料金プラン");
+        b.content = "B社プラン詳細".to_string();
+        let mut container = ResultContainer::new();
+        container.extend("e1", 1.0, vec![EngineItem::Result(a)]);
+        container.extend("e2", 1.0, vec![EngineItem::Result(b)]);
+        container.close(|_| 1.0, &[], 0.0, "", 0.0);
+        assert_eq!(container.ordered().len(), 2);
+    }
+
+    #[test]
+    fn mdn_filter_preserves_explanations_and_source_weights() {
+        let mut results = ResultContainer::new();
+        for (engine, weight, title) in [("mdn", 1.0, "Noise"), ("search", 3.0, "Fetch")] {
+            let hit = SearchResult::new(format!("https://{engine}.example/"), title);
+            results.extend(engine, weight, vec![EngineItem::Result(hit)]);
+        }
+        let mut explained = Vec::new();
+        results.close_with_explanations(
+            |_| 0.0,
+            &query_terms("fetch"),
+            "fetch",
+            &RankingOptions::default(),
+            |hit, score| explained.push((hit.title.clone(), score.position)),
+        );
+        assert_eq!(explained, [("Noise".into(), 1.0), ("Fetch".into(), 3.0)]);
+        assert_eq!(results.ordered().len(), 1);
+        assert_eq!(results.ordered()[0].title, "Fetch");
+    }
+
+    #[test]
+    fn rolling_body_grams_match_normalized_windows() {
+        fn reference(content: &str) -> Option<Vec<u128>> {
+            let chars: Vec<_> = content
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if chars.len() < 80 {
+                return None;
+            }
+            let mut keys: Vec<_> = chars
+                .windows(4)
+                .map(|window| {
+                    window
+                        .iter()
+                        .fold(0_u128, |key, &c| (key << 21) | u128::from(c))
+                })
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            Some(keys)
+        }
+
+        for content in [
+            String::new(),
+            "aB3".into(),
+            "abcd".into(),
+            "A".repeat(79),
+            "A!".repeat(79),
+            "Z9-a".repeat(27),
+            (0..=127).map(char::from).cycle().take(2048).collect(),
+            "Ab01".repeat(20),
+            "abcDEF 123, 456!".repeat(10),
+            "漢字かなカナ中文".repeat(10),
+            "🐈a🌳B🐶c💡D".repeat(20),
+            "İ".repeat(40),
+            "𐐀𐐩ßΣ".repeat(21),
+        ] {
+            assert_eq!(body_grams(&content), reference(&content), "{content}");
+        }
+    }
+
+    #[test]
+    fn packed_body_grams_match_unicode_exactness() {
+        let text_a = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ".repeat(3);
+        let text_b = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ".repeat(3);
+        let text_c = "かきくけこさしすせそたちつてとなにぬねのはひふへほまみむめも".repeat(3);
+        let ga = body_grams(&text_a).unwrap();
+        let gb = body_grams(&text_b).unwrap();
+        let gc = body_grams(&text_c).unwrap();
+        assert_eq!(ga, gb);
+        assert_eq!(sorted_intersection_count(&ga, &gb), ga.len());
+        assert!(sorted_intersection_count(&ga, &gc) < ga.len());
     }
 }

@@ -174,6 +174,8 @@ Four read-only tools are exposed:
 | `scrape_page` | Markdown, metadata, links, records, and fingerprint for a URL returned by `search`. |
 | `research` | Multi-query search and page reading with deduplication; `depth >= 2` includes evidence entries. |
 
+The MCP `initialize` instructions start with the active profile and the search sources that can actually answer, for example `Profile: clean. External engines: not used (local-only); local indexes: none.`
+
 <details>
 <summary>HTTP transport, token budgets, and safety limits</summary>
 
@@ -200,7 +202,7 @@ Fetches validate the destination and every redirect against non-public IP ranges
 - **Docker** (Linux AMD64 / ARM64, [GHCR](https://github.com/orgs/RustXNG/packages/container/package/rustxng)):
 
   <!-- x-release-please-start-version -->
-  Use `latest` for stable releases, or pin a version tag such as `ghcr.io/rustxng/rustxng:1.0.1`:
+  Use `latest` for stable releases, or pin a version tag such as `ghcr.io/rustxng/rustxng:1.5.0`:
   <!-- x-release-please-end -->
 
   ```bash
@@ -225,9 +227,9 @@ Select the source set with `--profile` (default: `standard`):
 
 | Profile | Command | Sources | External search |
 | --- | --- | --- | --- |
-| `standard` | `rustxng` | 35 keyless entries with documented API, RSS, or JSON endpoints, plus local indexes. | Yes |
+| `standard` | `rustxng` | 41 keyless entries (39 external documented API/RSS/JSON endpoints plus 2 local sources: the built-in documentation catalog and identifier resolver), plus local indexes. | Yes |
 | `clean` | `rustxng --profile clean` | Local crawl (`rustxng-index`) and Wikipedia dump (`rustxng-wikidump`) indexes only. | No |
-| `full` | `rustxng --profile full` | Additional HTML providers (including restrictive or unverified terms) plus billed Exa Search if `EXA_API_KEY` is set. | Yes |
+| `full` | `rustxng --profile full` | All `standard` sources plus policy-reviewed optional BYOK/API sources (for example, billed Exa Search when `EXA_API_KEY` is set). No prohibited or unreviewed HTML scrapers are enabled by default. | Yes |
 
 `full` does not override provider terms; enable only sources you are permitted to use. `clean` makes no external search requests, though explicit page fetches still go outbound. See [docs/PROVIDERS.md](docs/PROVIDERS.md) and [docs/CLEAN-PROFILE.md](docs/CLEAN-PROFILE.md).
 
@@ -291,6 +293,8 @@ Recorded from one maintainer environment (reference-page retrieval, not answer a
 
 The datasets differ and cannot be ranked against each other or compared directly with single-index APIs such as Exa or Tavily. Reproduction steps are in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
+Note: the Docs 100 gold pages overlap with the official documentation sites covered by the built-in doc catalog (and, when a local index is built, with its crawl seeds), which favors RustXNG's own sources. See the caveat in [the comparison record](docs/COMPARISON-2026-11-04.md).
+
 ### MCP compact payload vs raw HTTP JSON
 
 Median across 100 frozen queries with all 1,000 source URLs retained (excludes JSON-RPC framing; see [summary.json](bench/results/issue-resolution-2026-11-05/summary.json)):
@@ -316,5 +320,3 @@ Median across 100 frozen queries with all 1,000 source URLs retained (excludes J
 [AGPL-3.0-or-later](LICENSE). Based on SearXNG's design and engine behavior; upstream and third-party attribution is in [NOTICE](NOTICE). This license does not grant permission to collect or redistribute data from external search providers.
 
 [Issues](https://github.com/RustXNG/RustXNG/issues) · [Discussions](https://github.com/RustXNG/RustXNG/discussions) · [GOVERNANCE.md](GOVERNANCE.md) · [MAINTAINERS.md](MAINTAINERS.md)
-
-[![技術者倫理 遵守済み](https://img.shields.io/badge/%E6%8A%80%E8%A1%93%E8%80%85%E5%80%AB%E7%90%86-%E9%81%B5%E5%AE%88%E6%B8%88%E3%81%BF-0a0a0a?style=for-the-badge&labelColor=ffffff)](https://技術者倫理.com)

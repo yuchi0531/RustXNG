@@ -5,7 +5,7 @@
 //! legend links each photo to its position in the nested model.
 // engine-id: flickr_noapi
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
@@ -95,8 +95,12 @@ impl Engine for FlickrNoapi {
 
 /// The JSON payload of the `modelExport` assignment.
 fn model_export(body: &str) -> Option<serde_json::Value> {
-    let regex = Regex::new(r"(?m)^\s*modelExport:\s*(\{.*\}),\s*$").ok()?;
-    let captures = regex.captures(body)?;
+    static MODEL_EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\s*modelExport:\s*(\{.*\}),\s*$")
+            .expect("valid flickr model export pattern")
+    });
+
+    let captures = MODEL_EXPORT.captures(body)?;
     let payload = captures.get(1)?.as_str();
     serde_json::from_str(payload).ok()
 }

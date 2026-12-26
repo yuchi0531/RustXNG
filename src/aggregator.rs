@@ -347,16 +347,29 @@ struct IndexFailure {
     message: String,
 }
 
-/// Query a local index off the async workers and give up at the deadline.
-async fn bounded_index_search(
-    index: &Arc<LocalIndex>,
+struct IndexQuery {
     text: String,
     loose: bool,
     include_domains: Vec<String>,
     exclude_domains: Vec<String>,
     window: std::ops::Range<usize>,
+    hybrid_query: Option<(Vec<f32>, f32)>,
+}
+
+/// Query a local index off the async workers and give up at the deadline.
+async fn bounded_index_search(
+    index: &Arc<LocalIndex>,
+    query: IndexQuery,
     deadline: Instant,
-) -> Result<Vec<Hit>, IndexFailure> {
+) -> (bool, Result<Vec<Hit>, IndexFailure>) {
+    let IndexQuery {
+        text,
+        loose,
+        include_domains,
+        exclude_domains,
+        window,
+        hybrid_query,
+    } = query;
     let index = Arc::clone(index);
     let expires = tokio::time::Instant::from_std(deadline + INDEX_GRACE);
     let permit =
@@ -365,23 +378,32 @@ async fn bounded_index_search(
         {
             Ok(Ok(permit)) => permit,
             Ok(Err(error)) => {
-                return Err(IndexFailure {
-                    kind: FailureKind::Other,
-                    message: error.to_string(),
-                });
+                return (
+                    false,
+                    Err(IndexFailure {
+                        kind: FailureKind::Other,
+                        message: error.to_string(),
+                    }),
+                );
             }
             Err(_) => {
-                return Err(IndexFailure {
-                    kind: FailureKind::Timeout,
-                    message: "local search timed out waiting for capacity".to_string(),
-                });
+                return (
+                    false,
+                    Err(IndexFailure {
+                        kind: FailureKind::Timeout,
+                        message: "local search timed out waiting for capacity".to_string(),
+                    }),
+                );
             }
         };
     if tokio::time::Instant::now() >= expires {
-        return Err(IndexFailure {
-            kind: FailureKind::Timeout,
-            message: "local search timed out waiting for capacity".to_string(),
-        });
+        return (
+            false,
+            Err(IndexFailure {
+                kind: FailureKind::Timeout,
+                message: "local search timed out waiting for capacity".to_string(),
+            }),
+        );
     }
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -392,22 +414,47 @@ async fn bounded_index_search(
         } else {
             end
         };
-        index.search_range(&text, start..end, &include_domains, &exclude_domains, loose)
+        if let Some((query_vec, alpha)) = hybrid_query
+            && start == 0
+            && include_domains.is_empty()
+            && exclude_domains.is_empty()
+            && index.has_vectors()
+        {
+            match index.search_hybrid_vector(&text, Some(&query_vec), end, alpha) {
+                Ok(hits) => return (true, Ok(hits)),
+                Err(error) => {
+                    tracing::warn!(%error, "hybrid vector search failed; falling back to BM25");
+                }
+            }
+        }
+        (
+            false,
+            index.search_range(&text, start..end, &include_domains, &exclude_domains, loose),
+        )
     });
     match tokio::time::timeout_at(expires, task).await {
-        Ok(Ok(Ok(hits))) => Ok(hits),
-        Ok(Ok(Err(message))) => Err(IndexFailure {
-            kind: FailureKind::Other,
-            message,
-        }),
-        Ok(Err(error)) => Err(IndexFailure {
-            kind: FailureKind::Other,
-            message: format!("local search task failed: {error}"),
-        }),
-        Err(_) => Err(IndexFailure {
-            kind: FailureKind::Timeout,
-            message: "local search timed out".to_string(),
-        }),
+        Ok(Ok((hybrid_rrf, Ok(hits)))) => (hybrid_rrf, Ok(hits)),
+        Ok(Ok((hybrid_rrf, Err(message)))) => (
+            hybrid_rrf,
+            Err(IndexFailure {
+                kind: FailureKind::Other,
+                message,
+            }),
+        ),
+        Ok(Err(error)) => (
+            false,
+            Err(IndexFailure {
+                kind: FailureKind::Other,
+                message: format!("local search task failed: {error}"),
+            }),
+        ),
+        Err(_) => (
+            false,
+            Err(IndexFailure {
+                kind: FailureKind::Timeout,
+                message: "local search timed out".to_string(),
+            }),
+        ),
     }
 }
 
@@ -457,31 +504,33 @@ const MAX_RAW_CONTENT_LIMIT: usize = 10;
 
 /// Keep at most MAX hits per host, best first.
 fn cap_per_host(hits: Vec<Hit>, max: usize) -> Vec<Hit> {
-    let hosts: std::collections::HashSet<_> = hits
+    let hosts: Vec<String> = hits
         .iter()
-        .filter_map(|hit| {
+        .map(|hit| {
             url::Url::parse(&hit.url)
-                .ok()?
-                .host_str()
-                .map(str::to_owned)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                .unwrap_or_default()
         })
         .collect();
-    if hosts.len() <= 1 {
+    let mut first: Option<&str> = None;
+    let multi_host = hosts
+        .iter()
+        .filter(|host| !host.is_empty())
+        .any(|host| *first.get_or_insert(host.as_str()) != host.as_str());
+    if !multi_host {
         return hits;
     }
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     hits.into_iter()
-        .filter(|hit| {
-            let host = url::Url::parse(&hit.url)
-                .ok()
-                .and_then(|parsed| parsed.host_str().map(str::to_string))
-                .unwrap_or_default();
+        .zip(hosts)
+        .filter_map(|(hit, host)| {
             let count = counts.entry(host).or_insert(0);
             if *count >= max {
-                return false;
+                return None;
             }
             *count += 1;
-            true
+            Some(hit)
         })
         .collect()
 }
@@ -490,10 +539,12 @@ fn cap_per_host(hits: Vec<Hit>, max: usize) -> Vec<Hit> {
 struct IndexAnswer {
     elapsed: Duration,
     more: bool,
+    hybrid_rrf: bool,
     hits: Result<Vec<Hit>, IndexFailure>,
 }
 
-type IndexTasks = tokio::task::JoinSet<(&'static str, Duration, Result<Vec<Hit>, IndexFailure>)>;
+type IndexTasks =
+    tokio::task::JoinSet<(&'static str, Duration, bool, Result<Vec<Hit>, IndexFailure>)>;
 
 /// Wait for the index searches. The map keeps the merge order fixed.
 async fn collect_index_answers(
@@ -503,7 +554,7 @@ async fn collect_index_answers(
 ) -> BTreeMap<&'static str, IndexAnswer> {
     let mut answers = BTreeMap::new();
     while let Some(joined) = tasks.join_next().await {
-        let Ok((source, elapsed, mut hits)) = joined else {
+        let Ok((source, elapsed, hybrid_rrf, mut hits)) = joined else {
             continue;
         };
         let mut more = false;
@@ -519,6 +570,7 @@ async fn collect_index_answers(
             IndexAnswer {
                 elapsed,
                 more,
+                hybrid_rrf,
                 hits,
             },
         );
@@ -709,11 +761,20 @@ impl Searcher {
         close: impl FnOnce(&mut ResultContainer),
     ) -> bool {
         let settings = &self.settings.search;
-        if !answers
-            .values()
-            .flat_map(|answer| answer.hits.iter().flatten())
-            .any(|hit| f64::from(hit.score) >= settings.local_first_min_score)
-        {
+        let has_score = answers.values().any(|answer| {
+            let Ok(hits) = &answer.hits else {
+                return false;
+            };
+            if answer.hybrid_rrf {
+                // RRF scores max out around 1/(RRF_K+1) (~0.016), below BM25 thresholds.
+                hits.iter()
+                    .any(|hit| hit.score > 0.0 && hit.semantic.is_none_or(|sim| sim >= 0.0))
+            } else {
+                hits.iter()
+                    .any(|hit| f64::from(hit.score) >= settings.local_first_min_score)
+            }
+        });
+        if !has_score {
             return false;
         }
         let mut local = self.result_container(request);
@@ -1129,6 +1190,34 @@ impl Searcher {
         } else {
             deadline
         };
+        let use_sidecar = !self.settings.search.embedding_url.is_empty()
+            && self.settings.search.embedding_weight > 0.0
+            && local_start == 0
+            && request.include_domains.is_empty()
+            && request.exclude_domains.is_empty()
+            && (local_index.as_ref().is_some_and(|i| i.has_vectors())
+                || wiki_index.as_ref().is_some_and(|i| i.has_vectors()));
+        let hybrid_query = if use_sidecar {
+            let alpha = (self.settings.search.embedding_weight
+                / (1.0 + self.settings.search.embedding_weight))
+                .clamp(0.0, 1.0) as f32;
+            match self
+                .embed(&[request.query.query_text()], index_deadline)
+                .await
+            {
+                Ok(mut vectors) if vectors.len() == 1 => Some((vectors.swap_remove(0), alpha)),
+                Ok(_) => {
+                    tracing::debug!("hybrid query embedding skipped: unexpected vector count");
+                    None
+                }
+                Err(error) => {
+                    tracing::debug!("hybrid query embedding skipped: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut index_tasks = IndexTasks::new();
         for (source, index, loose) in [
             ("local_index", local_index, false),
@@ -1144,19 +1233,23 @@ impl Searcher {
                 };
                 let include_domains = request.include_domains.clone();
                 let exclude_domains = request.exclude_domains.clone();
+                let hybrid_query = hybrid_query.clone();
                 index_tasks.spawn(async move {
                     let started = Instant::now();
-                    let hits = bounded_index_search(
+                    let (hybrid_rrf, hits) = bounded_index_search(
                         &index,
-                        text,
-                        loose,
-                        include_domains,
-                        exclude_domains,
-                        local_start..local_end,
+                        IndexQuery {
+                            text,
+                            loose,
+                            include_domains,
+                            exclude_domains,
+                            window: local_start..local_end,
+                            hybrid_query,
+                        },
                         index_deadline,
                     )
                     .await;
-                    (source, started.elapsed(), hits)
+                    (source, started.elapsed(), hybrid_rrf, hits)
                 });
             }
         }
@@ -1226,8 +1319,11 @@ impl Searcher {
         if mode == SearchMode::LocalFirst && (!engines.is_empty() || routed.is_some()) {
             response.fallback_used = response.fallback_used.map(|_| true);
         }
-        // The official-site lookup starts as soon as Wikipedia has answered,
-        // not after the slowest engine.
+        // Wikipedia articles can lack P856. Run the explicit lookup independently.
+        let mut entity_tasks = tokio::task::JoinSet::new();
+        if external_allowed && !request.site_retry_done {
+            self.start_official_entity_lookup(&request, &mut entity_tasks);
+        }
         let official_tasks = std::sync::Mutex::new(tokio::task::JoinSet::new());
         let start_official = |outcome: &EngineOutcome| {
             if let Ok(mut tasks) = official_tasks.lock() {
@@ -1283,7 +1379,7 @@ impl Searcher {
         for outcome in &outcomes {
             start_official(outcome);
         }
-        let mut official_tasks = official_tasks
+        let official_tasks = official_tasks
             .into_inner()
             .unwrap_or_else(|error| error.into_inner());
 
@@ -1364,6 +1460,10 @@ impl Searcher {
                 }
             };
             container.paging |= answer.more;
+            if source == "local_index" {
+                self.rerank_index_hits(&request.query, &mut hits, deadline)
+                    .await;
+            }
             // The merge keeps only the position of these hits, not their BM25
             // score, so this is the last point where a local-index hit can
             // carry a semantic score. A named source keeps its own order, and
@@ -1378,27 +1478,16 @@ impl Searcher {
             response.error = Some(index_errors.join("; "));
         }
 
-        if !official_tasks.is_empty() {
-            // It started with Wikipedia's answer; give it a little more time,
-            // never past the search deadline.
-            let wait =
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(
-                        self.settings.search.official_sites_wait_ms,
-                    ));
-            let found = tokio::time::timeout(wait, official_tasks.join_next()).await;
-            if let Ok(Some(Ok(found))) = found {
-                let items: Vec<EngineItem> = found.into_iter().map(EngineItem::Result).collect();
-                response.engines.push("official site".to_string());
-                container.extend(
-                    "official site",
-                    self.settings.search.official_sites_weight,
-                    items,
-                );
-            } else {
-                official_tasks.abort_all();
-            }
+        let wait = Duration::from_millis(self.settings.search.official_sites_wait_ms);
+        if let Some(items) =
+            collect_official_sites([entity_tasks, official_tasks], deadline, wait).await
+        {
+            response.engines.push("official site".to_string());
+            container.extend(
+                "official site",
+                self.settings.search.official_sites_weight,
+                items,
+            );
         }
 
         close(&mut container);
@@ -1497,6 +1586,36 @@ impl Searcher {
         response
     }
 
+    /// Rejects candidates unrelated to the query subject (e.g. "flask" vs FreeBSD).
+    fn target_matches_subject(
+        subject: &str,
+        subject_tokens: &[String],
+        title: &str,
+        url: &str,
+    ) -> bool {
+        if subject_tokens.is_empty() {
+            // Short ASCII names ("LG") yield no tokens and stay unfiltered.
+            if subject.is_ascii() {
+                return !subject.trim().is_empty();
+            }
+            let page = url.rsplit('/').next().unwrap_or_default();
+            let page = percent_encoding::percent_decode_str(page)
+                .decode_utf8_lossy()
+                .replace('_', " ");
+            return std::iter::once(subject.trim())
+                .chain(subject.split_whitespace().filter(|word| !word.is_ascii()))
+                .any(|term| {
+                    crate::official::label_matches_term(title, term)
+                        || crate::official::label_matches_term(&page, term)
+                });
+        }
+        let title_lower = title.to_lowercase();
+        let url_lower = url.to_lowercase();
+        subject_tokens
+            .iter()
+            .any(|tok| title_lower.contains(tok) || url_lower.contains(tok))
+    }
+
     /// Start the official-site lookup for Wikipedia articles or Wikidata entities.
     fn start_official_lookup(
         &self,
@@ -1517,11 +1636,60 @@ impl Searcher {
         let Ok(items) = &outcome.items else {
             return;
         };
+        const SKIP_ASCII: &[&str] = &[
+            "and",
+            "api",
+            "app",
+            "cli",
+            "cost",
+            "doc",
+            "docs",
+            "documentation",
+            "fee",
+            "fees",
+            "for",
+            "free",
+            "from",
+            "guide",
+            "how",
+            "manual",
+            "max",
+            "new",
+            "official",
+            "plan",
+            "plans",
+            "price",
+            "pricing",
+            "pro",
+            "quickstart",
+            "sdk",
+            "site",
+            "the",
+            "tutorial",
+            "web",
+            "what",
+            "with",
+        ];
+        let subject = crate::official::official_search_term(&request.query.query_text());
+        let subject_tokens: Vec<String> = subject
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(str::to_ascii_lowercase)
+            .filter(|w| !SKIP_ASCII.contains(&w.as_str()))
+            .collect();
         let is_wikidata = outcome.engine == "wikidata";
         let targets: Vec<crate::official::Target> = items
             .iter()
             .filter_map(|item| match item {
                 EngineItem::Result(result) if is_wikidata => {
+                    if !Self::target_matches_subject(
+                        &subject,
+                        &subject_tokens,
+                        &result.title,
+                        &result.url,
+                    ) {
+                        return None;
+                    }
                     crate::official::entity_id_of(&result.url).map(|id| {
                         crate::official::Target::Entity {
                             id,
@@ -1530,6 +1698,14 @@ impl Searcher {
                     })
                 }
                 EngineItem::Result(result) => {
+                    if !Self::target_matches_subject(
+                        &subject,
+                        &subject_tokens,
+                        &result.title,
+                        &result.url,
+                    ) {
+                        return None;
+                    }
                     crate::official::article_of(&result.url).map(crate::official::Target::Article)
                 }
                 _ => None,
@@ -1553,6 +1729,74 @@ impl Searcher {
                 &kinds,
                 OFFICIAL_SITE_BUDGET,
                 &locale,
+            )
+            .await
+        });
+    }
+
+    fn official_site_query(query_text: &str) -> bool {
+        crate::official::wants_official_lookup(query_text)
+    }
+
+    fn start_official_entity_lookup(
+        &self,
+        request: &SearchRequest,
+        tasks: &mut tokio::task::JoinSet<Vec<SearchResult>>,
+    ) {
+        let query_text = request.query.query_text();
+        if !self.settings.search.official_sites
+            || !request.is_general_search()
+            || !tasks.is_empty()
+            || !Self::official_site_query(&query_text)
+        {
+            return;
+        }
+        // wbsearchentities wants a single language code; "" defaults to "en".
+        let language = match request.language.split(['-', '_']).next() {
+            Some("" | "all") | None => String::new(),
+            Some(language) => language.to_string(),
+        };
+        let Some(url) = crate::official::official_entity_search_url(&query_text, &language) else {
+            return;
+        };
+        let network = Arc::clone(&self.network);
+        let cache = Arc::clone(&self.cache);
+        let reader = self.page_reader.clone();
+        let kinds = crate::official::kinds_for(&query_text);
+        let locale = request.language.clone();
+        tasks.spawn(async move {
+            // The entity search shares the official-site budget.
+            let started = Instant::now();
+            let search =
+                crate::engine::EngineRequest::get(url).header("Accept", "application/json");
+            let response = match network
+                .fetch(search, OFFICIAL_SITE_BUDGET, Some(&cache), None)
+                .await
+            {
+                Ok(response) if response.status == 200 => response,
+                Ok(response) => {
+                    tracing::debug!(status = response.status, "official entity search refused");
+                    return Vec::new();
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "official entity search failed");
+                    return Vec::new();
+                }
+            };
+            let Ok(json) = response.json() else {
+                return Vec::new();
+            };
+            let targets: Vec<crate::official::Target> =
+                crate::official::parse_wbsearchentities(&json, crate::official::MAX_ARTICLES)
+                    .into_iter()
+                    .map(|(id, label)| crate::official::Target::Entity { id, label })
+                    .collect();
+            if targets.is_empty() {
+                return Vec::new();
+            }
+            let remaining = OFFICIAL_SITE_BUDGET.saturating_sub(started.elapsed());
+            crate::official::lookup_targets_cached(
+                &network, &cache, &reader, &targets, &kinds, remaining, &locale,
             )
             .await
         });
@@ -1660,8 +1904,10 @@ impl Searcher {
                     .record_trial_failure(&name, *kind, &self.settings.search, permit);
             }
             (None, Ok(items)) => {
+                // Resting protects remote services; a local miss costs nothing.
+                let count = items.len().max(usize::from(engine.is_offline()));
                 self.states
-                    .record_success(&name, items.len(), elapsed, &self.settings.search)
+                    .record_success(&name, count, elapsed, &self.settings.search)
             }
             (None, Err(kind)) => {
                 Metrics::incr(&self.metrics.engine_errors, 1);
@@ -1702,13 +1948,23 @@ impl Searcher {
             let offline_query = query.clone();
             let pageno = request.pageno;
             let expires = deadline.min(Instant::now() + timeout);
+            let network = Arc::clone(&self.network);
+            let cache = Arc::clone(&self.cache);
             // Dropping the set aborts a search still queued for a thread.
             let mut task = tokio::task::JoinSet::new();
             task.spawn_blocking(move || {
-                (Instant::now() < expires).then(|| handle.search_offline(&offline_query, pageno))
+                (Instant::now() < expires).then(|| {
+                    handle.search_offline_with(
+                        &offline_query,
+                        pageno,
+                        &network,
+                        Some(cache.as_ref()),
+                    )
+                })
             });
             return match tokio::time::timeout_at(expires.into(), task.join_next()).await {
-                Ok(Some(Ok(Some(Ok(items))))) => check_quality(engine.name(), query, items),
+                // Decoy detection is for remote pages, not for a local database.
+                Ok(Some(Ok(Some(Ok(items))))) => Ok(items),
                 Ok(Some(Ok(Some(Err(error))))) => Err(FailureKind::from(&error)),
                 Ok(Some(Err(_)) | None) => Err(FailureKind::Other),
                 Ok(Some(Ok(None))) | Err(_) => Err(FailureKind::Timeout),
@@ -1722,7 +1978,7 @@ impl Searcher {
                 .into_iter()
                 .next()
                 .expect("length checked above");
-            let response = self
+            let response = match self
                 .network
                 .fetch_before(
                     engine_request,
@@ -1732,10 +1988,18 @@ impl Searcher {
                     engine.proxy(),
                 )
                 .await
-                .map_err(|error| {
+            {
+                Ok(response) => response,
+                Err(crate::network::NetworkError::Status { response, .. })
+                    if engine.accepts_status(response.status) =>
+                {
+                    *response
+                }
+                Err(error) => {
                     tracing::debug!(engine = %engine.name(), %error, "engine request failed");
-                    error.failure_kind()
-                })?;
+                    return Err(error.failure_kind());
+                }
+            };
             let items = engine.parse(&response, query).map_err(|error| {
                 tracing::debug!(engine = %engine.name(), %error, "engine response rejected");
                 FailureKind::from(&error)
@@ -1772,6 +2036,11 @@ impl Searcher {
         for outcome in outcomes {
             match outcome {
                 Ok(response) => responses.push(response),
+                Err(crate::network::NetworkError::Status { response, .. })
+                    if engine.accepts_status(response.status) =>
+                {
+                    responses.push(*response);
+                }
                 Err(error) => {
                     tracing::debug!(engine = %engine.name(), %error, "engine request failed");
                     if first_failure.is_none() {
@@ -2156,6 +2425,7 @@ impl Searcher {
         let topk = hits.len().min(settings.embedding_topk);
         if settings.embedding_url.is_empty()
             || topk == 0
+            || hits.iter().any(|hit| hit.semantic.is_some())
             || deadline.saturating_duration_since(Instant::now()).is_zero()
         {
             return;
@@ -2187,6 +2457,68 @@ impl Searcher {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+    }
+
+    /// Reorder the first local index hits with a cross-encoder.
+    ///
+    /// The model reads query and page together, so it separates sibling pages
+    /// that embeddings place side by side. Any failure keeps the given order.
+    async fn rerank_index_hits(&self, query: &Query, hits: &mut [Hit], deadline: Instant) {
+        let settings = &self.settings.search;
+        let topk = hits.len().min(settings.rerank_topk);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if settings.rerank_url.is_empty() || topk < 2 || remaining.is_zero() {
+            return;
+        }
+        let documents: Vec<String> = hits[..topk]
+            .iter()
+            .map(|hit| {
+                let text = format!("{}\n{}", hit.title, hit.snippet);
+                text.chars().take(RERANK_CHARS).collect()
+            })
+            .collect();
+        let request = self.request_rerank(query.query_text(), &documents);
+        match tokio::time::timeout(remaining, request).await {
+            Ok(Ok(relevance)) => apply_rerank(&mut hits[..topk], &relevance),
+            Ok(Err(error)) => tracing::warn!(%error, "local index reranking skipped"),
+            Err(_) => tracing::warn!("local index reranking timed out at the search deadline"),
+        }
+    }
+
+    async fn request_rerank(
+        &self,
+        query: String,
+        documents: &[String],
+    ) -> Result<Vec<f64>, String> {
+        let base = self.settings.search.rerank_url.trim_end_matches('/');
+        let url = if base.ends_with("/rerank") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/rerank")
+        } else {
+            format!("{base}/v1/rerank")
+        };
+        let mut response = self
+            .embed_client
+            .post(&url)
+            .json(&serde_json::json!({
+                "model": self.settings.search.rerank_model,
+                "query": query,
+                "documents": documents,
+            }))
+            .send()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("rerank http {}", response.status().as_u16()));
+        }
+        let bytes = read_capped_body(&mut response, 1024 * 1024)
+            .await
+            .map_err(|_| "rerank response could not be read".to_string())?;
+        let payload: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        rerank_scores(&payload, documents.len())
+            .ok_or_else(|| "rerank response does not score every document once".to_string())
     }
 
     /// Ask the embeddings endpoint for one vector per input text, bounded by `deadline`.
@@ -2425,6 +2757,76 @@ where
 }
 
 /// Cosine similarity of two equally sized vectors.
+/// Characters of title and excerpt sent to the reranker per page.
+const RERANK_CHARS: usize = 900;
+
+/// One finite relevance score per document, in document order.
+fn rerank_scores(payload: &serde_json::Value, count: usize) -> Option<Vec<f64>> {
+    let mut scores = vec![None; count];
+    for item in payload.get("results")?.as_array()? {
+        let index = usize::try_from(item.get("index")?.as_u64()?).ok()?;
+        let score = item.get("relevance_score")?.as_f64()?;
+        let slot = scores.get_mut(index)?;
+        if slot.is_some() || !score.is_finite() {
+            return None;
+        }
+        *slot = Some(score);
+    }
+    scores.into_iter().collect()
+}
+
+/// Rescales values to mean 0 and deviation 1; equal values all become 0.
+fn standardized(values: &[f64]) -> Vec<f64> {
+    let count = values.len().max(1) as f64;
+    let mean = values.iter().sum::<f64>() / count;
+    let deviation = (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / count).sqrt();
+    values
+        .iter()
+        .map(|value| {
+            if deviation > 0.0 {
+                (value - mean) / deviation
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Sorts hits by reranker score plus embedding similarity, equally weighted.
+///
+/// The two scales differ, so both are standardized within this one answer.
+/// Scores move with the order: the best score stays on the first hit.
+fn apply_rerank(hits: &mut [Hit], relevance: &[f64]) {
+    let lowest = hits
+        .iter()
+        .filter_map(|hit| hit.semantic)
+        .fold(f32::INFINITY, f32::min);
+    let similarity: Vec<f64> = hits
+        .iter()
+        .map(|hit| hit.semantic.unwrap_or(lowest))
+        .map(|value| {
+            if value.is_finite() {
+                f64::from(value)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let mut order: Vec<(f64, Hit)> = standardized(relevance)
+        .into_iter()
+        .zip(standardized(&similarity))
+        .zip(hits.iter())
+        .map(|((relevance, similarity), hit)| (relevance + similarity, hit.clone()))
+        .collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut scores: Vec<f32> = hits.iter().map(|hit| hit.score).collect();
+    scores.sort_by(|a, b| b.total_cmp(a));
+    for ((slot, (_, hit)), score) in hits.iter_mut().zip(order).zip(scores) {
+        *slot = hit;
+        slot.score = score;
+    }
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f64 {
     if a.is_empty() || a.len() != b.len() {
         return 0.0;
@@ -2463,6 +2865,30 @@ fn failure_kind_from_error_type(error_type: &str) -> FailureKind {
         "resting" => FailureKind::Resting,
         _ => FailureKind::Other,
     }
+}
+
+/// Collects both lookup paths in a fixed order under one shared deadline.
+async fn collect_official_sites(
+    lookups: [tokio::task::JoinSet<Vec<SearchResult>>; 2],
+    deadline: Instant,
+    wait: Duration,
+) -> Option<Vec<EngineItem>> {
+    let now = Instant::now();
+    let expires = now + wait.min(deadline.saturating_duration_since(now));
+    let mut items = None;
+    for mut tasks in lookups {
+        if tasks.is_empty() {
+            continue;
+        }
+        if let Ok(Some(Ok(found))) =
+            tokio::time::timeout_at(expires.into(), tasks.join_next()).await
+        {
+            items
+                .get_or_insert_with(Vec::new)
+                .extend(found.into_iter().map(EngineItem::Result));
+        }
+    }
+    items
 }
 
 /// The answers that are ready by `deadline`; instant ones always are.
@@ -2798,27 +3224,35 @@ mod orchestration_tests {
         let deadline = Instant::now() - INDEX_GRACE + Duration::from_millis(20);
         let error = bounded_index_search(
             &searcher.local_index.get().unwrap(),
-            "needle".into(),
-            false,
-            Vec::new(),
-            Vec::new(),
-            0..LOCAL_PAGE_SIZE,
+            IndexQuery {
+                text: "needle".into(),
+                loose: false,
+                include_domains: Vec::new(),
+                exclude_domains: Vec::new(),
+                window: 0..LOCAL_PAGE_SIZE,
+                hybrid_query: None,
+            },
             deadline,
         )
         .await
+        .1
         .unwrap_err();
         assert_eq!(error.kind, FailureKind::Timeout);
         drop(occupied);
         let hits = bounded_index_search(
             &searcher.local_index.get().unwrap(),
-            "needle".into(),
-            false,
-            Vec::new(),
-            Vec::new(),
-            0..LOCAL_PAGE_SIZE,
+            IndexQuery {
+                text: "needle".into(),
+                loose: false,
+                include_domains: Vec::new(),
+                exclude_domains: Vec::new(),
+                window: 0..LOCAL_PAGE_SIZE,
+                hybrid_query: None,
+            },
             Instant::now() + Duration::from_secs(1),
         )
         .await
+        .1
         .map_err(|error| error.message)
         .unwrap();
         assert_eq!(hits.len(), 1);
@@ -3412,6 +3846,48 @@ mod orchestration_tests {
         assert_eq!(response.results[0].url, "https://docs.example/semantic");
     }
 
+    fn rerank_hit(url: &str, score: f32, semantic: Option<f32>) -> Hit {
+        Hit {
+            url: url.to_string(),
+            title: String::new(),
+            snippet: String::new(),
+            score,
+            semantic,
+        }
+    }
+
+    #[test]
+    fn reranking_combines_both_signals_and_keeps_scores_descending() {
+        let mut hits = vec![
+            rerank_hit("a", 3.0, Some(0.5)),
+            rerank_hit("b", 2.0, Some(0.6)),
+            rerank_hit("c", 1.0, None),
+        ];
+        apply_rerank(&mut hits, &[-4.0, 5.0, -3.0]);
+        let order: Vec<(&str, f32)> = hits.iter().map(|h| (h.url.as_str(), h.score)).collect();
+        assert_eq!(order, [("b", 3.0), ("c", 2.0), ("a", 1.0)]);
+
+        // Without any vector the reranker decides alone.
+        let mut plain = vec![rerank_hit("a", 2.0, None), rerank_hit("b", 1.0, None)];
+        apply_rerank(&mut plain, &[0.1, 0.9]);
+        assert_eq!(plain[0].url, "b");
+    }
+
+    #[test]
+    fn incomplete_rerank_answers_are_refused() {
+        let answer = |results| serde_json::json!({ "results": results });
+        let good = answer(serde_json::json!([
+            {"index": 1, "relevance_score": 2.0}, {"index": 0, "relevance_score": -1.0}
+        ]));
+        assert_eq!(rerank_scores(&good, 2), Some(vec![-1.0, 2.0]));
+        assert_eq!(rerank_scores(&good, 3), None);
+        assert_eq!(rerank_scores(&good, 1), None);
+        let twice = answer(serde_json::json!([
+            {"index": 0, "relevance_score": 2.0}, {"index": 0, "relevance_score": 1.0}
+        ]));
+        assert_eq!(rerank_scores(&twice, 2), None);
+    }
+
     #[test]
     fn semantic_weights_lift_the_number_without_reordering_the_source() {
         let hit = |score: f32, semantic: Option<f32>| Hit {
@@ -3589,6 +4065,192 @@ mod orchestration_tests {
         searcher.start_official_lookup(&general_req, &wd_outcome, &mut wd_tasks);
         assert_eq!(wd_tasks.len(), 1);
         drop(wd_tasks);
+    }
+
+    #[test]
+    fn official_entity_lookups_want_explicit_official_queries() {
+        assert!(Searcher::official_site_query("気象庁 公式"));
+        assert!(Searcher::official_site_query("npm official site"));
+        assert!(Searcher::official_site_query("Rust Official"));
+        // Plain queries keep their own words as the term.
+        assert!(!Searcher::official_site_query("気象庁 天気"));
+        assert!(!Searcher::official_site_query("rust site"));
+        // Nothing but the official words remains.
+        assert!(!Searcher::official_site_query("公式"));
+        assert!(!Searcher::official_site_query("official site"));
+    }
+
+    #[test]
+    fn official_lookup_skips_unrelated_ascii_subjects() {
+        let flask = vec!["flask".to_string()];
+        assert!(!Searcher::target_matches_subject(
+            "flask",
+            &flask,
+            "FreeBSD",
+            "https://en.wikipedia.org/wiki/FreeBSD"
+        ));
+        assert!(Searcher::target_matches_subject(
+            "flask",
+            &flask,
+            "Flask (web framework)",
+            "https://en.wikipedia.org/wiki/Flask_(web_framework)"
+        ));
+        let openai = vec!["openai".to_string()];
+        assert!(!Searcher::target_matches_subject(
+            "openai",
+            &openai,
+            "Google Cloud",
+            "https://en.wikipedia.org/wiki/Google_Cloud_Platform"
+        ));
+        assert!(Searcher::target_matches_subject(
+            "openai",
+            &openai,
+            "OpenAI",
+            "https://en.wikipedia.org/wiki/OpenAI"
+        ));
+        assert!(Searcher::target_matches_subject(
+            "国税庁",
+            &[],
+            "国税庁",
+            "https://ja.wikipedia.org/wiki/%E5%9B%BD%E7%A8%8E%E5%BA%81"
+        ));
+    }
+
+    #[test]
+    fn official_lookup_requires_a_cjk_subject_match() {
+        let subject = crate::official::official_search_term("ソニー 公式サイト");
+        let matches = |title: &str| {
+            let url = format!(
+                "https://ja.wikipedia.org/wiki/{}",
+                crate::engine::util::encode(title)
+            );
+            Searcher::target_matches_subject(&subject, &[], title, &url)
+        };
+        assert!(matches("ソニー"));
+        assert!(!matches("ソニック"));
+        assert!(!Searcher::target_matches_subject(
+            "",
+            &[],
+            "ソニー",
+            "https://ja.wikipedia.org/wiki/x"
+        ));
+    }
+
+    #[test]
+    fn official_entity_lookup_requires_intent_and_a_subject() {
+        for query in [
+            "OpenAI API 料金",
+            "Claude API 料金",
+            "Supabase 料金 プラン",
+            "金沢 兼六園 入園料",
+            "兼六園の営業時間",
+            "JR 時刻表",
+            "JR 運賃",
+            "国税庁 確定申告",
+            "Stripe 手数料",
+            "Acme 価格",
+            "Acme pricing",
+            "Acme Price",
+            "Acme fees",
+        ] {
+            assert!(Searcher::official_site_query(query), "{query}");
+        }
+        for query in [
+            "rust async",
+            "python list methods documentation",
+            "attention is all you need arxiv",
+            "pricing api",
+            "Rust API docs",
+        ] {
+            assert!(!Searcher::official_site_query(query), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn official_entity_lookup_starts_once_for_explicit_general_queries() {
+        let searcher = searcher(vec![]);
+        let mut tasks = tokio::task::JoinSet::new();
+        let plain = SearchRequest::new(query("気象庁 天気", &searcher.registry));
+        searcher.start_official_entity_lookup(&plain, &mut tasks);
+        assert!(tasks.is_empty());
+
+        let mut named = SearchRequest::new(query("気象庁 公式サイト", &searcher.registry));
+        named.engines = vec!["wikipedia".to_string()];
+        searcher.start_official_entity_lookup(&named, &mut tasks);
+        assert!(tasks.is_empty());
+
+        let official = SearchRequest::new(query("気象庁の公式サイト", &searcher.registry));
+        searcher.start_official_entity_lookup(&official, &mut tasks);
+        assert_eq!(tasks.len(), 1);
+        searcher.start_official_entity_lookup(&official, &mut tasks);
+        assert_eq!(tasks.len(), 1);
+        drop(tasks);
+    }
+
+    #[tokio::test]
+    async fn official_lookups_keep_ready_results_when_the_other_path_stalls() {
+        for entity_ready in [true, false] {
+            let mut ready = tokio::task::JoinSet::new();
+            ready.spawn(async { vec![SearchResult::new("https://example.org/", "Example")] });
+            let mut stalled = tokio::task::JoinSet::new();
+            stalled.spawn(std::future::pending());
+            tokio::task::yield_now().await;
+            let lookups = if entity_ready {
+                [ready, stalled]
+            } else {
+                [stalled, ready]
+            };
+            let items = collect_official_sites(lookups, Instant::now(), Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(items.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn official_lookups_merge_overlapping_results_once() {
+        let lookups = ["entity", "article"].map(|source| {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async move {
+                vec![
+                    SearchResult::new("https://example.org/", "Example"),
+                    SearchResult::new(format!("https://example.org/{source}"), source),
+                ]
+            });
+            tasks
+        });
+        let wait = Duration::from_secs(1);
+        let items = collect_official_sites(lookups, Instant::now() + wait, wait)
+            .await
+            .unwrap();
+        let mut container = ResultContainer::new();
+        container.extend("official site", 1.0, items);
+        assert_eq!(container.main_results().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn resolved_identifiers_rank_first_in_general_search() {
+        let settings = Settings::defaults();
+        let resolver =
+            crate::engines::resolver::Resolver::from_config(settings.engine("resolver").unwrap())
+                .unwrap();
+        let web = FakeEngine::build("web", &["general"], 3, false);
+        let searcher = searcher(vec![web, resolver]);
+        for (text, expected) in [
+            ("rfc 9110", "https://www.rfc-editor.org/rfc/rfc9110"),
+            ("pep 8", "https://peps.python.org/pep-0008/"),
+            ("10.1038/nature12345", "https://doi.org/10.1038/nature12345"),
+            ("tokio-rs/tokio github", "https://github.com/tokio-rs/tokio"),
+        ] {
+            let request = SearchRequest::new(query(text, &searcher.registry));
+            let response = searcher.search(request).await;
+            assert!(
+                response.results.iter().any(|hit| hit.engine == "web"),
+                "{text}"
+            );
+            assert_eq!(response.results[0].engine, "resolver", "{text}");
+            assert_eq!(response.results[0].url, expected, "{text}");
+        }
     }
 
     #[test]
@@ -4964,5 +5626,137 @@ mod tests {
         assert!((dot(&[1.0f32, 0.0], &[0.0f32, 1.0])).abs() < 1e-6);
         assert_eq!(dot(&[], &[1.0]), 0.0);
         assert_eq!(dot(&[1.0f32], &[1.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn local_answers_suffice_accepts_positive_hybrid_rrf_scores() {
+        let mut settings = Settings::default();
+        settings.search.local_first_min_results = 1;
+        settings.search.local_first_min_score = 1.0;
+        let searcher = Searcher::new(settings).unwrap();
+        let request = SearchRequest::new(Query::parse("rust", &EngineRegistry::default(), &[]));
+        let make_answers = |hybrid_rrf, score, semantic| {
+            let mut answers = BTreeMap::new();
+            answers.insert(
+                "local_index",
+                IndexAnswer {
+                    elapsed: Duration::from_millis(1),
+                    more: false,
+                    hybrid_rrf,
+                    hits: Ok(vec![Hit {
+                        url: "https://example.test/rust".into(),
+                        title: "Rust".into(),
+                        snippet: "Systems programming".into(),
+                        score,
+                        semantic,
+                    }]),
+                },
+            );
+            answers
+        };
+        let close = |container: &mut ResultContainer| {
+            container.close(|_| 1.0, &[], 0.0, "", 0.0);
+        };
+        assert!(!searcher.local_answers_suffice(
+            &make_answers(false, 0.015, None),
+            &request,
+            close
+        ));
+        assert!(searcher.local_answers_suffice(
+            &make_answers(true, 0.015, Some(0.4)),
+            &request,
+            close
+        ));
+        assert!(!searcher.local_answers_suffice(
+            &make_answers(true, 0.015, Some(-0.1)),
+            &request,
+            close
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepts_status_passes_non_2xx_response_to_engine_parse() {
+        use crate::engine::{Engine, EngineItem, EngineMeta, EngineRequest, EngineResponse};
+
+        struct StatusAwareEngine {
+            meta: EngineMeta,
+            url: String,
+        }
+
+        impl Engine for StatusAwareEngine {
+            fn meta(&self) -> &EngineMeta {
+                &self.meta
+            }
+
+            fn build_request(
+                &self,
+                _query: &Query,
+                _pageno: u32,
+            ) -> Result<EngineRequest, crate::engine::EngineError> {
+                Ok(EngineRequest::get(self.url.clone()))
+            }
+
+            fn accepts_status(&self, status: u16) -> bool {
+                status == 404
+            }
+
+            fn parse(
+                &self,
+                response: &EngineResponse,
+                _query: &Query,
+            ) -> Result<Vec<EngineItem>, crate::engine::EngineError> {
+                assert_eq!(response.status, 404);
+                Ok(Vec::new())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/empty",
+                axum::routing::get(|| async {
+                    (axum::http::StatusCode::NOT_FOUND, r#"{"code":"404001"}"#)
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut settings = Settings::defaults();
+        settings.search.local_index_path.clear();
+        settings.search.wikipedia_index_path.clear();
+        let mut config =
+            crate::settings::EngineConfig::new("status-aware", "status_aware", "sa", &["general"]);
+        config.base_url = Some(format!("http://{addr}"));
+        config.disabled = Some(false);
+        settings.engines = vec![config.clone()];
+        let searcher = Searcher::new(settings).unwrap();
+        let engine: EngineHandle = Arc::new(StatusAwareEngine {
+            meta: EngineMeta::from_config(
+                &config,
+                crate::engine::EngineDefaults {
+                    categories: &["general"],
+                    shortcut: "sa",
+                    paging: false,
+                    time_range_support: false,
+                    safesearch: false,
+                    language_support: false,
+                    weight: 1.0,
+                    timeout: 2.0,
+                },
+            ),
+            url: format!("http://{addr}/empty"),
+        });
+        let request = SearchRequest::new(Query::parse("test", &searcher.registry, &[]));
+        let outcome = searcher
+            .run_engine_inner(
+                &engine,
+                &request,
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(outcome.unwrap().len(), 0);
+        server.abort();
     }
 }

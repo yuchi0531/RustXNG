@@ -1,5 +1,4 @@
 merge_queue:
-  mode: serial
   max_parallel_checks: 1
   reset_on_external_merge: always
   queue_controls_comment: false
@@ -11,6 +10,9 @@ merge_protections_settings:
     - -draft
     - -conflict
     - -closed
+    - '-title ~= (?i)^chore\(.*\): release'
+    - -body ~= (?i)generated with \[Release Please\]
+    - -head ~= (?i)^release-please(?:[-/]|$)
     - -label = merge:hold
     - -label = needs-design
     - -label = needs-ci
@@ -19,8 +21,6 @@ merge_protections_settings:
     - or:
         - author = sahenjp
         - author = dependabot[bot]
-        - author = github-actions[bot]
-        - author = release-please[bot]
         - approved-reviews-by = sahenjp
 
 merge_protections:
@@ -53,6 +53,9 @@ queue_rules:
       - -draft
       - -conflict
       - -closed
+      - '-title ~= (?i)^chore\(.*\): release'
+      - -body ~= (?i)generated with \[Release Please\]
+      - -head ~= (?i)^release-please(?:[-/]|$)
       - -label = merge:hold
       - -label = needs-design
       - -label = needs-ci
@@ -61,8 +64,6 @@ queue_rules:
       - or:
           - author = sahenjp
           - author = dependabot[bot]
-          - author = github-actions[bot]
-          - author = release-please[bot]
           - approved-reviews-by = sahenjp
 
 priority_rules:

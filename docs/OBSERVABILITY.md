@@ -128,6 +128,9 @@ sum(rate(searxng_search_duration_seconds_sum[5m]))
 
 - 生存確認は `/healthz`、構成の妥当性は `/readyz`（または `rustxng --check-config`）で行い、
   `searxng_ready` はアラート用の複製として使います。3 つは同じ判定を共有しています。
+  `/readyz` の `engine_status` は各エンジンが今ルーティング対象になれるかを返します。
+  休止やサーキット開放だけでは 200 は 503 になりません。詳細な失敗率と残り時間は
+  `/stats/errors` と `/metrics` を使います。
 - `searxng_engines_error_count_total` の増加は上流の失敗、`searxng_engines_resting` は空応答が続いた休止を示します。
 - `searxng_engines_circuit_state{state="open"}` はサーキットが開いて検索から外れている状態、
   `searxng_engines_circuit_failure_ratio` はその判断に使った直近の失敗率です。
@@ -171,5 +174,8 @@ Issue を作成し、次の成功を確認すると自動で閉じます。
 - 取得失敗中は既存のエンジン障害を解決扱いにしません。復旧は次の正常な観測で判定します。
 - 公開 Issue には URL、個別のエンジン名、検索内容を掲載しません。
 
-`retry-ci` は同一リポジトリの PR で初回の CI が失敗し、失敗したジョブが
-すべてステップ開始前またはランナー準備で停止した場合のみ、失敗ジョブを 1 回再実行します。
+`retry-ci` は同一リポジトリの `ci` と `release-please` で実行結果が `failure`
+または `startup_failure` となり、`run_attempt <= 3` かつ失敗・キャンセルされたジョブが
+すべてステップ開始前またはランナー準備（`Set up job`）で停止した場合に、
+失敗ジョブを再実行します。実行結果全体が `cancelled` の場合（後続コミットによる自動キャンセルや
+手動キャンセル）は再実行しません。

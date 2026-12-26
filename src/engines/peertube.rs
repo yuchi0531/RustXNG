@@ -75,12 +75,15 @@ impl Engine for Peertube {
         let language = locale_language(&query.locale);
         if language != "all" {
             // Upstream appends these unencoded.
-            url.push_str(&format!("&languageOneOf[]={language}"));
-            url.push_str(&format!("&boostLanguages[]={language}"));
+            url.push_str("&languageOneOf[]=");
+            url.push_str(&language);
+            url.push_str("&boostLanguages[]=");
+            url.push_str(&language);
         }
         if let Some(range) = query.time_range {
             if let Some(date) = start_date(range) {
-                url.push_str(&format!("&startDate={date}"));
+                url.push_str("&startDate=");
+                url.push_str(&date);
             }
         }
         Ok(EngineRequest::get(url).header("Accept", "application/json"))

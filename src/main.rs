@@ -53,9 +53,9 @@ USAGE:
 OPTIONS:
     --profile <NAME>       Built-in provider set (default: standard)
                              standard  keyless providers that allow automated use
-                             full      standard + search engines whose terms
-                                       forbid automated access (private use only;
-                                       read their terms first)
+                             full      standard + policy-reviewed optional BYOK
+                                       API providers (skipped when no key is set;
+                                       see docs/PROVIDERS.md for terms)
                              clean     local indexes only, no external search;
                                        build them first (--check-config shows
                                        `ready` in its JSON)
@@ -152,6 +152,9 @@ fn parse_args() -> Result<Option<Args>, String> {
                 args.profile = Some(Profile::parse(&other["--profile=".len()..])?);
             }
             "-b" | "--bind" => args.bind = Some(argv.next().ok_or("--bind needs an address")?),
+            other if other.starts_with("--bind=") => {
+                args.bind = Some(other["--bind=".len()..].to_string());
+            }
             "-p" | "--port" => {
                 let value = argv.next().ok_or("--port needs a number")?;
                 args.port = Some(value.parse().map_err(|_| "--port needs a number")?);
@@ -353,9 +356,11 @@ async fn run() -> ExitCode {
             &searcher.settings,
             searcher.local_index.is_some(),
             searcher.wiki_index.is_some(),
-        );
-        // No search has run yet, so only the circuit policy can be reported
-        // here. The live per-engine phases are on `/stats` and `/metrics`.
+        )
+        .with_engine_snapshots(&searcher.engine_snapshots());
+        // No search has run yet, so engine_status is idle except for engines
+        // that failed to initialise. Live phases after traffic are on `/stats`
+        // and `/metrics`; the circuit policy itself is reported below.
         let circuit = &searcher.settings.search.circuit;
         let report = serde_json::json!({
             "profile": profile.name(),
@@ -365,6 +370,7 @@ async fn run() -> ExitCode {
             "local_index": readiness.local_index,
             "reasons": readiness.reasons,
             "degraded": readiness.degraded,
+            "engine_status": readiness.engine_status,
             "warnings": warnings,
             "circuit": {
                 "enabled": circuit.enabled,
@@ -744,9 +750,21 @@ fn apply_listener(
         settings.server.port = port;
     }
     let (bind, port) = (&settings.server.bind_address, settings.server.port);
-    format!("{bind}:{port}")
-        .parse()
-        .map_err(|error| format!("invalid listen address {bind}:{port}: {error}"))
+    let trimmed = bind.trim();
+    let ip = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(IpAddr::V6)
+            .map_err(|error| format!("invalid listen address {bind}:{port}: {error}"))?
+    } else {
+        trimmed
+            .parse::<IpAddr>()
+            .map_err(|error| format!("invalid listen address {bind}:{port}: {error}"))?
+    };
+    Ok(SocketAddr::new(ip, port))
 }
 
 /// Seconds since the epoch.
@@ -913,10 +931,11 @@ impl StopSignals {
 fn profile_notice(profile: Profile) -> Option<&'static str> {
     match profile {
         Profile::Full => Some(
-            "NOTICE: the `full` profile enables HTML providers whose terms may forbid \
-             automated access, in addition to the standard set. Review each provider's \
-             conditions in docs/PROVIDERS.md before sending queries; personal use does \
-             not override provider terms.",
+            "NOTICE: the `full` profile adds policy-reviewed optional API providers \
+             (skipped at startup when their API key is unset: EXA_API_KEY, \
+             CONTEXT_DEV_API_KEY, DEEPSEEK_API_KEY, PERPLEXITY_API_KEY, LINKUP_API_KEY, \
+             or Marginalia `api_key`) to the standard set. Review each provider's terms, \
+             billing, and data-reuse conditions in docs/PROVIDERS.md before sending queries.",
         ),
         Profile::Standard | Profile::Clean => None,
     }
@@ -988,7 +1007,10 @@ mod tests {
     #[test]
     fn full_profile_notice_warns_about_provider_terms() {
         let notice = profile_notice(Profile::Full).expect("full prints a notice");
-        assert!(notice.contains("HTML providers"), "{notice}");
+        assert!(notice.contains("optional API providers"), "{notice}");
+        assert!(notice.contains("EXA_API_KEY"), "{notice}");
+        assert!(notice.contains("PERPLEXITY_API_KEY"), "{notice}");
+        assert!(notice.contains("LINKUP_API_KEY"), "{notice}");
         assert!(notice.contains("docs/PROVIDERS.md"), "{notice}");
         assert!(notice.contains("terms"), "{notice}");
         assert!(profile_notice(Profile::Standard).is_none());
@@ -1155,5 +1177,30 @@ mod tests {
             answer.contains("first") && answer.contains("last"),
             "{answer}"
         );
+    }
+
+    #[test]
+    fn apply_listener_accepts_ipv4_and_ipv6_addresses() {
+        for (bind, expected) in [
+            ("127.0.0.1", "127.0.0.1:29483"),
+            ("0.0.0.0", "0.0.0.0:29483"),
+            ("::1", "[::1]:29483"),
+            ("[::1]", "[::1]:29483"),
+            ("::", "[::]:29483"),
+            ("[::]", "[::]:29483"),
+        ] {
+            let mut settings = Settings::defaults();
+            let addr = apply_listener(&mut settings, Some(bind.to_string()), Some(29483))
+                .unwrap_or_else(|error| panic!("bind {bind:?} should parse: {error}"));
+            assert_eq!(addr, expected.parse::<SocketAddr>().unwrap());
+        }
+
+        for invalid in ["[127.0.0.1]", "not-an-ip", ""] {
+            let mut settings = Settings::defaults();
+            assert!(
+                apply_listener(&mut settings, Some(invalid.to_string()), Some(29483)).is_err(),
+                "bind {invalid:?} should be rejected"
+            );
+        }
     }
 }

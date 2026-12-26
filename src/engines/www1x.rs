@@ -1,7 +1,9 @@
 //! 1x engine, ported from searx/engines/www1x.py.
 // engine-id: www1x
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+use regex::Regex;
 
 use crate::engine::util::*;
 use crate::engine::{
@@ -24,7 +26,8 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 
 const BASE_URL: &str = "https://1x.com";
 const GALLERY_URL: &str = "https://gallery.1x.com/";
-const DATA_RE: &str = "(?s)<data[^>]*>(.*?)</data>";
+static DATA_RE: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new("(?s)<data[^>]*>(.*?)</data>"));
 
 /// 1x stock photography.
 pub struct Www1x {
@@ -62,7 +65,8 @@ impl Engine for Www1x {
         _query: &Query,
     ) -> Result<Vec<EngineItem>, EngineError> {
         let body = response.text();
-        let pattern = regex::Regex::new(DATA_RE)
+        let pattern = DATA_RE
+            .as_ref()
             .map_err(|error| EngineError::Parse(format!("invalid data pattern: {error}")))?;
         let Some(captures) = pattern.captures(&body) else {
             return Ok(Vec::new());

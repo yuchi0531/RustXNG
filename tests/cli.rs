@@ -79,6 +79,7 @@ fn check_config_reports_a_profile_without_sources() {
     assert_eq!(json["ready"], false, "{json}");
     assert_eq!(json["engines"], 0);
     assert_eq!(json["reasons"].as_array().map(Vec::len), Some(2), "{json}");
+    assert_eq!(json["engine_status"], serde_json::json!([]), "{json}");
 }
 
 #[test]
@@ -382,4 +383,19 @@ fn sigterm_stops_after_the_shutdown_grace() {
     // The client connection is closed by the stopped server; the engine thread
     // finishes its sleep on its own and is not part of the server process.
     engine.join().expect("engine thread");
+}
+
+#[test]
+fn check_config_accepts_equals_form_bind_flag() {
+    let output = binary()
+        .args(["--check-config", "--profile", "clean", "--bind=::1"])
+        .output()
+        .expect("run the binary");
+    assert!(
+        output.status.success(),
+        "--bind=::1 should be accepted: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = json_stdout(&output);
+    assert_eq!(json["profile"], "clean");
 }

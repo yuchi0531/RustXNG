@@ -6,12 +6,13 @@ COPY settings.toml settings.full.toml settings.clean.toml ./
 COPY src ./src
 COPY templates ./templates
 COPY static ./static
+COPY data ./data
 RUN cargo build --release --locked
 
 # Runtime stage
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates curl bzip2 poppler-utils poppler-data \
+    && apt-get install --no-install-recommends -y ca-certificates poppler-utils poppler-data \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home searxng
 WORKDIR /app

@@ -1,7 +1,9 @@
 //! Sogou-Images engine, ported from searx/engines/sogou_images.py.
 // engine-id: sogou_images
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+use regex::Regex;
 
 use crate::engine::util::*;
 use crate::engine::{
@@ -23,7 +25,8 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 };
 
 const BASE_URL: &str = "https://pic.sogou.com";
-const STATE_RE: &str = "(?s)window\\.__INITIAL_STATE__\\s*=\\s*(\\{.*?\\});";
+static STATE_RE: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new("(?s)window\\.__INITIAL_STATE__\\s*=\\s*(\\{.*?\\});"));
 
 /// Sogou image search.
 pub struct SogouImages {
@@ -59,7 +62,8 @@ impl Engine for SogouImages {
         _query: &Query,
     ) -> Result<Vec<EngineItem>, EngineError> {
         let body = response.text();
-        let pattern = regex::Regex::new(STATE_RE)
+        let pattern = STATE_RE
+            .as_ref()
             .map_err(|error| EngineError::Parse(format!("invalid state pattern: {error}")))?;
         let Some(captures) = pattern.captures(&body) else {
             return Ok(Vec::new());

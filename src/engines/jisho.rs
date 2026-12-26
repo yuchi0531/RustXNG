@@ -141,17 +141,19 @@ fn infobox(forms: &[String], url: &str, definitions: &[(String, String, String)]
         if part_of_speech == "Wikipedia definition" {
             content.push_str("</ul><small>Wikipedia, CC BY-SA 3.0.</small><ul>");
         }
-        let part = if part_of_speech.is_empty() {
-            String::new()
-        } else {
-            format!("<i>{part_of_speech}</i>: ")
-        };
-        let note = if extra.is_empty() {
-            String::new()
-        } else {
-            format!(" ({extra})")
-        };
-        content.push_str(&format!("<li>{part}{english}{note}</li>"));
+        content.push_str("<li>");
+        if !part_of_speech.is_empty() {
+            content.push_str("<i>");
+            content.push_str(part_of_speech);
+            content.push_str("</i>: ");
+        }
+        content.push_str(english);
+        if !extra.is_empty() {
+            content.push_str(" (");
+            content.push_str(extra);
+            content.push(')');
+        }
+        content.push_str("</li>");
     }
     content.push_str("</ul>");
     Infobox {

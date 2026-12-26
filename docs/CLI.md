@@ -24,7 +24,7 @@ rustxng mcp [--profile NAME] [--config FILE]     serve MCP tools on stdin/stdout
 | `-c`, `--config <FILE>` | settings file laid over the profile (default: `$SEARXNG_SETTINGS_PATH`) |
 | `-b`, `--bind <ADDRESS>` | listen address (default: `server.bind_address`, loopback by default) |
 | `-p`, `--port <PORT>` | listen port (default: `server.port`, 29483) |
-| `--check-config` | validate settings, build engines, print readiness JSON; opens no socket |
+| `--check-config` | validate settings, build engines, print readiness JSON including `engine_status`; opens no socket |
 | `--check-engines` | probe every enabled engine once; exit code stays 0 unless the profile cannot be built |
 | `--query <TEXT>` | query used by `--check-engines` (default: `rust`) |
 | `--timeout <SECS>` | per-engine deadline for `--check-engines` (default: 5) |
@@ -40,8 +40,8 @@ and `--port` also accept the `--flag=value` form.
 ### Profiles
 
 - `standard` — keyless providers that allow automated use (default).
-- `full` — standard plus engines whose terms forbid automated access (private
-  use only; read their terms first).
+- `full` — standard plus policy-reviewed optional BYOK API providers (skipped
+  at startup when no API key is set; operator terms and charges apply).
 - `clean` — your own crawl and Wikipedia-dump indexes only; zero external
   search engines. Requests that read a URL (such as `/scrape`, MCP `read_page`
   or `research` page reads) still fetch it. `/readyz` reports not ready without
@@ -88,6 +88,7 @@ rustxng-index <command> [options]
 | `restore` | replace the index with a verified backup |
 | `migrate` | rebuild an older-schema index to the current schema |
 | `upsert-url` / `delete-url` | index/remove a single document |
+| `import` | add or replace pages from a JSONL file in one commit |
 | `embed` | write `<index>/vectors.bin` from an embeddings endpoint |
 
 Selected `crawl` flags:
@@ -133,7 +134,7 @@ rustxng-wikidump --index DIR --base-url URL [--parallel 3] [--max-chars 800]
 
 `--base-url` is a Wikimedia dump directory (for example
 `https://ftp.acc.umu.se/mirror/wikimedia.org/dumps/enwiki/20261001/`). It lists
-the multistream part files with `curl`, downloads `--parallel` (1–4) at a time,
+the multistream part files in process over HTTP and libbzip2, downloads `--parallel` (1–4) at a time,
 and indexes article lead sections of at least `--min-bytes` bytes, at most
 `--max-chars` characters each. Exit codes: 0 success, 1 runtime failure,
 2 usage error.

@@ -1,7 +1,9 @@
 //! Quark (Shenma) engine, ported from searx/engines/quark.py.
 // engine-id: quark
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+use regex::Regex;
 
 use crate::engine::util::*;
 use crate::engine::{
@@ -24,8 +26,13 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 
 const GENERAL_URL: &str = "https://quark.sm.cn/s";
 const IMAGES_URL: &str = "https://vt.sm.cn/api/pic/list";
-const CAPTCHA_RE: &str = "\"action\"\\s*:\\s*\"captcha\"";
-const SCRIPT_RE: &str = "(?s)<script\\s+type=\"application/json\"\\s+id=\"s-data-[^\"]+\"\\s+data-used-by=\"hydrate\">(.*?)</script>";
+static CAPTCHA_RE: LazyLock<Result<Regex, regex::Error>> =
+    LazyLock::new(|| Regex::new("\"action\"\\s*:\\s*\"captcha\""));
+static SCRIPT_RE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+    Regex::new(
+        "(?s)<script\\s+type=\"application/json\"\\s+id=\"s-data-[^\"]+\"\\s+data-used-by=\"hydrate\">(.*?)</script>",
+    )
+});
 const TITLE_PATHS: &[&str] = &[
     "titleProps.content",
     "title.content",
@@ -115,8 +122,9 @@ impl Engine for Quark {
         _query: &Query,
     ) -> Result<Vec<EngineItem>, EngineError> {
         let body = response.text();
-        let captcha =
-            regex::Regex::new(CAPTCHA_RE).map_err(|error| EngineError::Parse(error.to_string()))?;
+        let captcha = CAPTCHA_RE
+            .as_ref()
+            .map_err(|error| EngineError::Parse(error.to_string()))?;
         if captcha.is_match(&body) {
             return Err(EngineError::Captcha);
         }
@@ -161,8 +169,9 @@ fn parse_images(body: &str) -> Result<Vec<EngineItem>, EngineError> {
 }
 
 fn parse_general(body: &str) -> Result<Vec<EngineItem>, EngineError> {
-    let pattern =
-        regex::Regex::new(SCRIPT_RE).map_err(|error| EngineError::Parse(error.to_string()))?;
+    let pattern = SCRIPT_RE
+        .as_ref()
+        .map_err(|error| EngineError::Parse(error.to_string()))?;
     let mut results = Vec::new();
     for captures in pattern.captures_iter(body) {
         let Some(blob) = captures.get(1) else {

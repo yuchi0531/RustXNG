@@ -141,6 +141,11 @@ pub struct Settings {
     /// Accepted for compatibility with SearXNG configs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doi_resolvers: Option<toml::Table>,
+    /// The built-in profile this configuration was loaded from. Not a
+    /// settings file field: `--profile` / `RUSTXNG_PROFILE` selects it, and a
+    /// user file only layers on top of it.
+    #[serde(skip)]
+    pub profile: Profile,
 }
 
 impl Default for Settings {
@@ -161,6 +166,7 @@ impl Default for Settings {
             mcp: McpSettings::default(),
             categories_as_tabs: Vec::new(),
             doi_resolvers: None,
+            profile: Profile::Standard,
         }
     }
 }
@@ -211,13 +217,16 @@ impl Default for ResearchSettings {
 
 /// Page fetching backend. `direct` keeps the built-in fetcher that validates
 /// every destination locally. `deepseek` sends the URL to the DeepSeek Fetch
-/// API, which returns Markdown.
+/// Every destination is validated locally under `direct`. `deepseek` sends
+/// the URL to the DeepSeek Fetch API, and `rustcrawl` delegates extraction to
+/// a self-hosted RustCrawl server (`POST /fetch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FetchProvider {
     #[default]
     Direct,
     DeepSeek,
+    RustCrawl,
 }
 
 /// Page fetching configuration for MCP `read_page` and HTTP raw content.
@@ -248,6 +257,7 @@ pub struct FetchSettings {
     /// Request timeout for one page fetch, in seconds.
     pub timeout: f64,
     pub deepseek: DeepSeekFetchSettings,
+    pub rustcrawl: RustCrawlFetchSettings,
 }
 
 impl Default for FetchSettings {
@@ -256,6 +266,26 @@ impl Default for FetchSettings {
             provider: FetchProvider::Direct,
             timeout: 20.0,
             deepseek: DeepSeekFetchSettings::default(),
+            rustcrawl: RustCrawlFetchSettings::default(),
+        }
+    }
+}
+
+/// Configuration for the optional self-hosted RustCrawl backend.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RustCrawlFetchSettings {
+    pub base_url: String,
+    pub api_key: String,
+    pub only_main: bool,
+}
+
+impl Default for RustCrawlFetchSettings {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8080".into(),
+            api_key: String::new(),
+            only_main: true,
         }
     }
 }
@@ -707,6 +737,12 @@ pub struct Search {
     pub embedding_weight: f64,
     /// How many of the top results are re-ranked by embedding similarity.
     pub embedding_topk: usize,
+    /// Rerank endpoint (`/v1/rerank`) for local index hits. Empty disables it.
+    pub rerank_url: String,
+    /// Model name sent to the rerank endpoint.
+    pub rerank_model: String,
+    /// How many of the first local index hits are reranked.
+    pub rerank_topk: usize,
     /// The statistical circuit breaker in front of the engines.
     pub circuit: CircuitSettings,
 }
@@ -854,7 +890,7 @@ impl Default for Search {
             wikipedia_index_path: String::new(),
             official_sites: true,
             official_sites_weight: 1.0,
-            official_sites_wait_ms: 400,
+            official_sites_wait_ms: 1_500,
             engine_allowlist: Vec::new(),
             raw_content_chars: 8_000,
             page_renderer_command: Vec::new(),
@@ -865,6 +901,9 @@ impl Default for Search {
             authority_weight: 8.0,
             embedding_weight: 2.5,
             embedding_topk: 25,
+            rerank_url: String::new(),
+            rerank_model: String::new(),
+            rerank_topk: 20,
             circuit: CircuitSettings::default(),
         }
     }
@@ -944,7 +983,7 @@ impl Default for Outgoing {
             keepalive_expiry: 5.0,
             proxies: BTreeMap::new(),
             using_tor_proxy: false,
-            identified_ua: false,
+            identified_ua: true,
             contact: String::new(),
             host_spacing_ms: 0,
             host_spacing_overrides: BTreeMap::new(),
@@ -1255,6 +1294,7 @@ impl Settings {
                 None => Settings::defaults(),
             },
         };
+        settings.profile = profile;
         settings.apply_env();
         settings.validate()?;
         Ok(settings)
@@ -1758,8 +1798,8 @@ impl Settings {
             }
         }
         let loopback = matches!(
-            self.server.bind_address.as_str(),
-            "127.0.0.1" | "localhost" | "::1"
+            self.server.bind_address.trim(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
         );
         if !loopback && !self.server.limiter.is_enabled() {
             warnings.push(
@@ -1844,10 +1884,15 @@ impl Settings {
     /// The base URL of absolute links, without a trailing slash.
     pub fn base_url(&self) -> String {
         let base = self.server.base_url.clone().unwrap_or_else(|| {
-            let host = if self.server.bind_address == "0.0.0.0" {
-                "localhost"
-            } else {
-                self.server.bind_address.as_str()
+            let bind = self.server.bind_address.trim();
+            let unbracketed = bind
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+                .unwrap_or(bind);
+            let host = match unbracketed {
+                "0.0.0.0" | "::" => "localhost".to_string(),
+                other if other.parse::<std::net::Ipv6Addr>().is_ok() => format!("[{other}]"),
+                other => other.to_string(),
             };
             format!("http://{host}:{}", self.server.port)
         });
@@ -1863,8 +1908,8 @@ pub enum Profile {
     /// `settings.toml`: reviewed keyless default entries, subject to their recorded conditions.
     #[default]
     Standard,
-    /// `settings.full.toml`: opt-in sources that may require additional permissions.
-    /// Private or personal use does not override any provider's terms.
+    /// `settings.full.toml`: `standard` plus policy-reviewed optional BYOK API providers
+    /// skipped at startup when their key is unset. Operator billing and terms apply.
     Full,
     /// `settings.clean.toml`: search only locally prebuilt crawl and dump indexes.
     Clean,
@@ -3066,8 +3111,12 @@ engines:
             settings.enabled_engines().any(|engine| engine.name == name)
         };
         assert!(!enabled(&standard, "exaapi"));
-        assert!(!enabled(&standard, "yahoo japan"));
-        assert!(enabled(&full, "yahoo japan"));
+        for name in ["yahoo", "yahoo japan", "naver", "keenable", "fynd"] {
+            assert!(!enabled(&standard, name), "{name} enabled in Standard");
+            assert!(!enabled(&full, name), "{name} enabled in Full");
+        }
+        assert!(!enabled(&standard, "openalex"));
+        assert!(standard.enabled_engines().all(|e| enabled(&full, &e.name)));
         assert!(enabled(&full, "exaapi"));
         assert!(enabled(&full, "wikipedia"));
         assert_eq!(clean.enabled_engines().count(), 0, "clean runs no engine");
@@ -3085,7 +3134,7 @@ engines:
         let path = dir.join("settings.toml");
         std::fs::write(
             &path,
-            "[server]\nport = 19999\n[[engines]]\nname = \"yahoo japan\"\ndisabled = true\n",
+            "[server]\nport = 19999\n[[engines]]\nname = \"exaapi\"\ndisabled = true\n",
         )
         .unwrap();
         let settings = Settings::load_profile(Some(&path), Profile::Full).unwrap();
@@ -3095,12 +3144,12 @@ engines:
         assert!(
             !settings
                 .enabled_engines()
-                .any(|engine| engine.name == "yahoo japan")
+                .any(|engine| engine.name == "exaapi")
         );
         assert!(
             settings
                 .enabled_engines()
-                .any(|engine| engine.name == "yahoo")
+                .any(|engine| engine.name == "wikipedia")
         );
     }
 
@@ -3132,6 +3181,25 @@ engines:
         let mut settings = Settings::defaults();
         settings.search.formats.push("yaml".into());
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn rustcrawl_fetch_settings_are_parsed() {
+        let toml = r#"
+            [fetch]
+            provider = "rustcrawl"
+            timeout = 15
+
+            [fetch.rustcrawl]
+            base_url = "http://127.0.0.1:8080"
+            api_key = "TOK"
+            only_main = false
+        "#;
+        let settings: Settings = toml::from_str(toml).unwrap();
+        assert_eq!(settings.fetch.provider, FetchProvider::RustCrawl);
+        assert_eq!(settings.fetch.rustcrawl.base_url, "http://127.0.0.1:8080");
+        assert_eq!(settings.fetch.rustcrawl.api_key, "TOK");
+        assert!(!settings.fetch.rustcrawl.only_main);
     }
 
     #[test]
@@ -3220,5 +3288,39 @@ engines:
         clone.shortcut = settings.engines[0].shortcut.clone();
         settings.engines.push(clone);
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn base_url_formats_ipv6_and_wildcard_bind_addresses() {
+        for (bind, expected) in [
+            ("127.0.0.1", "http://127.0.0.1:29483"),
+            ("0.0.0.0", "http://localhost:29483"),
+            ("::1", "http://[::1]:29483"),
+            ("[::1]", "http://[::1]:29483"),
+            ("::", "http://localhost:29483"),
+            ("[::]", "http://localhost:29483"),
+        ] {
+            let mut settings = Settings::defaults();
+            settings.server.base_url = None;
+            settings.server.bind_address = bind.to_string();
+            settings.server.port = 29483;
+            assert_eq!(settings.base_url(), expected, "bind_address = {bind:?}");
+            assert!(
+                url::Url::parse(&settings.base_url()).is_ok(),
+                "base_url must be a valid URL for {bind:?}"
+            );
+        }
+
+        for loopback in ["::1", "[::1]"] {
+            let mut settings = Settings::defaults();
+            settings.server.bind_address = loopback.to_string();
+            assert!(
+                !settings
+                    .warnings()
+                    .iter()
+                    .any(|w| w.contains("not loopback")),
+                "{loopback:?} should be recognized as loopback"
+            );
+        }
     }
 }

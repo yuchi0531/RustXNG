@@ -142,7 +142,7 @@ mod tests {
             EngineItem::Result(result) => {
                 assert_eq!(result.url, "https://neocities.org/site/example");
                 assert_eq!(result.title, "Example site");
-                assert_eq!(result.content, "A personal site about rust .");
+                assert_eq!(result.content, "A personal site about rust.");
                 assert_eq!(
                     result.thumbnail.as_deref(),
                     Some("https://neocities.org/screenshots/example.png")

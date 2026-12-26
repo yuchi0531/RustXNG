@@ -3,6 +3,68 @@
 
 このファイルの形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に従います。バージョニング方針は本文末尾の「セマンティックバージョニング」を参照してください。
 
+## [1.5.0](https://github.com/RustXNG/RustXNG/compare/v1.4.1...v1.5.0) (2026-12-24)
+
+
+### Features
+
+* compliance-clean full profile, stronger keyless standard, doc_catalog packing, and optional AVX2+FMA kernels ([#221](https://github.com/RustXNG/RustXNG/issues/221)) ([a106eb2](https://github.com/RustXNG/RustXNG/commit/a106eb2b8413cfd051bdc43d89147ba1dfc1dc66))
+* **fetch:** add optional rustcrawl backend for Markdown extraction ([#222](https://github.com/RustXNG/RustXNG/issues/222)) ([3ecc902](https://github.com/RustXNG/RustXNG/commit/3ecc902550afdc79b22c82022faa73a7fbd61c56))
+
+## [1.4.1](https://github.com/RustXNG/RustXNG/compare/v1.4.0...v1.4.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **doc_catalog:** preserve title hits, separate Korean, validate URLs ([#219](https://github.com/RustXNG/RustXNG/issues/219)) ([6e7f5dd](https://github.com/RustXNG/RustXNG/commit/6e7f5dd95801e878c9752f64f9eb84fe931fb78c))
+
+## [1.4.0](https://github.com/RustXNG/RustXNG/compare/v1.3.0...v1.4.0) (2026-12-23)
+
+
+### Features
+
+* **engines:** add an official documentation catalog and gentler 429 handling ([#215](https://github.com/RustXNG/RustXNG/issues/215)) ([bab63b9](https://github.com/RustXNG/RustXNG/commit/bab63b9da477efe7c8f2d8257565d993f83d45b5))
+* **engines:** add optional TinySearch engine ([#206](https://github.com/RustXNG/RustXNG/issues/206)) ([0864dee](https://github.com/RustXNG/RustXNG/commit/0864dee9c948d196a1611fe079bd85fc30949069))
+* **index:** add bulk import and optional cross-encoder reranking ([#216](https://github.com/RustXNG/RustXNG/issues/216)) ([987e336](https://github.com/RustXNG/RustXNG/commit/987e336eed5e3a99432bb446f224e445a7bfdad8))
+
+
+### Bug Fixes
+
+* **cli,settings:** support IPv6 bind addresses and --bind= flag ([#210](https://github.com/RustXNG/RustXNG/issues/210)) ([d635fc9](https://github.com/RustXNG/RustXNG/commit/d635fc94e82f3b56ac58dbf62c9df7a3f87b260f))
+* **engines:** preserve Context.dev publication dates ([#213](https://github.com/RustXNG/RustXNG/issues/213)) ([ea8fef5](https://github.com/RustXNG/RustXNG/commit/ea8fef5b5800707abdc8931d0a4ad3731f4a79f2))
+* **mcp,egov_laws,scrape,ci:** resolve open issues [#200](https://github.com/RustXNG/RustXNG/issues/200)-[#202](https://github.com/RustXNG/RustXNG/issues/202) and CI failures ([#203](https://github.com/RustXNG/RustXNG/issues/203)) ([d4031fc](https://github.com/RustXNG/RustXNG/commit/d4031fca4bfacb846b942ef54f5a28548fe19e4d))
+* **plugins:** skip UTC fallback for unknown places in time_zone plugin ([#208](https://github.com/RustXNG/RustXNG/issues/208)) ([ad7d3b8](https://github.com/RustXNG/RustXNG/commit/ad7d3b84e99257e9e7a0511c18948c0247a8bb05))
+* **site:** update domutils to 4.1.2 for six advisories ([#217](https://github.com/RustXNG/RustXNG/issues/217)) ([56d956c](https://github.com/RustXNG/RustXNG/commit/56d956cbb82dda0b54d615dc38cde521d37cbe9c))
+
+## [1.3.0](https://github.com/RustXNG/RustXNG/compare/v1.2.0...v1.3.0) (2026-12-22)
+
+
+### Features
+
+* **engines:** add optional Context.dev search engine ([#198](https://github.com/RustXNG/RustXNG/issues/198)) ([2760a0f](https://github.com/RustXNG/RustXNG/commit/2760a0f495de4da7b590361c4c4190ac88d5be0b))
+
+## [1.2.0](https://github.com/RustXNG/RustXNG/compare/v1.1.0...v1.2.0) (2026-12-20)
+
+
+### Features
+
+* **mcp:** describe active profile and sources in instructions ([#195](https://github.com/RustXNG/RustXNG/issues/195)) ([c1cf1b1](https://github.com/RustXNG/RustXNG/commit/c1cf1b1f84db22680b60b273eca72fe138b23142))
+
+## [1.1.0](https://github.com/RustXNG/RustXNG/compare/v1.0.2...v1.1.0) (2026-12-20)
+
+
+### Features
+
+* **readyz:** add per-engine status without changing probe status codes ([#190](https://github.com/RustXNG/RustXNG/issues/190)) ([646467c](https://github.com/RustXNG/RustXNG/commit/646467cd575d9eadb01af0415d501830cc76857e))
+
+## [1.0.2](https://github.com/RustXNG/RustXNG/compare/v1.0.1...v1.0.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **alpinelinux:** percent-encode query text in search URL ([#188](https://github.com/RustXNG/RustXNG/issues/188)) ([b558510](https://github.com/RustXNG/RustXNG/commit/b5585108ff42c382acca56d3fcfdca024fc9d9e5))
+* **azure,bench:** escape KQL string literals and close spawned log handle ([#187](https://github.com/RustXNG/RustXNG/issues/187)) ([be8d73b](https://github.com/RustXNG/RustXNG/commit/be8d73bcd6f341cff9a3bd05020f7ef9449ef57e))
+
 ## [1.0.1](https://github.com/RustXNG/RustXNG/compare/v1.0.0...v1.0.1) (2026-12-19)
 
 

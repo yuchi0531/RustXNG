@@ -5,7 +5,7 @@
 //! answer uses ISO codes where upstream prints the currency names.
 // engine-id: currency_convert
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
@@ -86,8 +86,12 @@ fn iso4217(raw: &str) -> Option<String> {
     None
 }
 fn conversion(text: &str) -> Option<Conversion> {
-    let pattern = Regex::new(r"(?i)(\d+(?:\.\d+)?) ([^.0-9]+) (?:in|to) ([^.0-9]+)").ok()?;
-    let captures = pattern.captures(text)?;
+    static CONVERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(\d+(?:\.\d+)?) ([^.0-9]+) (?:in|to) ([^.0-9]+)")
+            .expect("valid currency conversion pattern")
+    });
+
+    let captures = CONVERSION.captures(text)?;
     let amount = captures.get(1)?.as_str().parse::<f64>().ok()?;
     let from = iso4217(captures.get(2)?.as_str())?;
     let to = iso4217(captures.get(3)?.as_str())?;

@@ -1,7 +1,7 @@
 //! Tokyo Toshokan engine, ported from searx/engines/tokyotoshokan.py.
 // engine-id: tokyotoshokan
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use crate::engine::util::*;
 use crate::engine::{
@@ -9,6 +9,11 @@ use crate::engine::{
 };
 use crate::query::Query;
 use crate::settings::EngineConfig;
+
+// Upstream's torrent size pattern, tolerating the space some rows use.
+static SIZE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)[\d.]+(?:\s*(?:T|G|M))?B").expect("valid torrent size pattern")
+});
 
 const DEFAULTS: EngineDefaults = EngineDefaults {
     categories: &["files"],
@@ -71,9 +76,6 @@ impl Engine for TokyoToshokan {
         if rows.is_empty() || rows.len() % 2 != 0 {
             return Ok(Vec::new());
         }
-        // Upstream's torrent size pattern, tolerating the space some rows use.
-        let size_re = regex::Regex::new(r"(?i)[\d.]+(?:\s*(?:T|G|M))?B")
-            .map_err(|error| EngineError::Parse(format!("bad size pattern: {error}")))?;
         let mut results = Vec::new();
         for pair in rows.chunks(2) {
             let name_row = pair[0];
@@ -107,7 +109,7 @@ impl Engine for TokyoToshokan {
                 for part in desc.split('|') {
                     let part = part.trim();
                     if let Some(size) = part.strip_prefix("Size:") {
-                        if let Some(found) = size_re.find(size.trim()) {
+                        if let Some(found) = SIZE_RE.find(size.trim()) {
                             builder = builder.metadata("filesize", found.as_str());
                         }
                     } else if let Some(date) = part.strip_prefix("Date:") {

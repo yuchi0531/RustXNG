@@ -561,6 +561,16 @@
       "module": "yahoo_shopping",
       "base_url": "",
       "search_url": "https://shopping.yahoo.co.jp/search/{query}/0/"
+    },
+    "context_dev": {
+      "module": "context_dev",
+      "base_url": "",
+      "search_url": ""
+    },
+    "tinysearch": {
+      "module": "tinysearch",
+      "base_url": "",
+      "search_url": ""
     }
   }
 }
