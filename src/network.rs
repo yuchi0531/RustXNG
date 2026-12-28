@@ -123,6 +123,11 @@ fn evict_host_slots(slots: &mut HostSlots, now: tokio::time::Instant) {
 pub struct Network {
     client: reqwest::Client,
     credentialed_client: reqwest::Client,
+    /// Client that leaves redirects to the caller for requests that collect
+    /// cookies from an intermediate redirect in one chain. It pins TLS 1.3
+    /// because Yahoo's search ATS rejects the default multi-version rustls
+    /// ClientHello.
+    no_redirect_client: reqwest::Client,
     /// Direct-only client for third-party media; no engine host exemptions.
     media_client: reqwest::Client,
     media_proxy_blocked: bool,
@@ -153,9 +158,9 @@ pub struct Network {
 
 #[derive(Eq, Hash, PartialEq)]
 enum ProxyKey {
-    Configured(String),
+    Configured(String, bool),
     // The system matcher has at most one proxy per destination scheme.
-    System(String),
+    System(String, bool),
 }
 
 fn proxy_destination(url: &reqwest::Url) -> Result<axum::http::Uri, NetworkError> {
@@ -421,6 +426,18 @@ fn build_client(
     redirects: reqwest::redirect::Policy,
     resolver: Option<Arc<dyn Resolve>>,
 ) -> Result<reqwest::Client, NetworkError> {
+    build_client_inner(outgoing, extra_proxy, redirects, resolver, false)
+}
+
+/// Build a client, optionally pinning TLS 1.3 only for hosts whose WAF rejects
+/// the default multi-version ClientHello (Yahoo's search ATS).
+fn build_client_inner(
+    outgoing: &crate::settings::Outgoing,
+    extra_proxy: Option<reqwest::Proxy>,
+    redirects: reqwest::redirect::Policy,
+    resolver: Option<Arc<dyn Resolve>>,
+    tls13_only: bool,
+) -> Result<reqwest::Client, NetworkError> {
     let mut builder = reqwest::Client::builder()
         .redirect(redirects)
         .referer(false)
@@ -437,6 +454,11 @@ fn build_client(
         )
         .danger_accept_invalid_certs(!outgoing.verify)
         .user_agent(default_user_agent());
+    if tls13_only {
+        builder = builder
+            .min_tls_version(reqwest::tls::Version::TLS_1_3)
+            .max_tls_version(reqwest::tls::Version::TLS_1_3);
+    }
     if let Some(path) = &outgoing.ca_bundle {
         let pem = std::fs::read(path)
             .map_err(|e| NetworkError::Build(format!("cannot read CA bundle {path}: {e}")))?;
@@ -514,11 +536,19 @@ impl Network {
         };
         let client = build_direct(false)?;
         let credentialed_client = build_direct(true)?;
+        let no_redirect_client = build_client_inner(
+            outgoing,
+            None,
+            reqwest::redirect::Policy::none(),
+            Some(resolver.clone()),
+            true,
+        )?;
         let (media_client, media_proxy_blocked) =
             crate::fetch::public_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
             client,
             credentialed_client,
+            no_redirect_client,
             system_proxy,
             engine_hosts,
             media_client,
@@ -614,11 +644,22 @@ impl Network {
     /// Pick the route before DNS. Only a client pinned to a single proxy
     /// may resolve a private proxy name. A direct request to that same name
     /// still uses the validating resolver.
+    #[cfg(test)]
     fn client_for(
         &self,
         url: &reqwest::Url,
         proxy: Option<&str>,
         credentialed: bool,
+    ) -> Result<reqwest::Client, NetworkError> {
+        self.client_for_redirect(url, proxy, credentialed, true)
+    }
+
+    fn client_for_redirect(
+        &self,
+        url: &reqwest::Url,
+        proxy: Option<&str>,
+        credentialed: bool,
+        follow_redirects: bool,
     ) -> Result<reqwest::Client, NetworkError> {
         let explicit = proxy
             .map(str::trim)
@@ -632,23 +673,32 @@ impl Network {
                 })
             });
         if let Some(address) = explicit {
-            return self.proxy_client(ProxyKey::Configured(address.into()), || {
-                configured_proxy("all", address)
-            });
+            return self.proxy_client(
+                ProxyKey::Configured(address.into(), follow_redirects),
+                follow_redirects,
+                || configured_proxy("all", address),
+            );
         }
         if self.outgoing.proxies.is_empty() {
             if let Some(route) = self.system_proxy.intercept(&proxy_destination(url)?) {
-                return self.proxy_client(ProxyKey::System(url.scheme().into()), || {
-                    let proxy = configured_proxy("all", &route.uri().to_string())?;
-                    Ok(if let Some(header) = route.basic_auth() {
-                        proxy.custom_http_auth(header.clone())
-                    } else if let Some((user, password)) = route.raw_auth() {
-                        proxy.basic_auth(user, password)
-                    } else {
-                        proxy
-                    })
-                });
+                return self.proxy_client(
+                    ProxyKey::System(url.scheme().into(), follow_redirects),
+                    follow_redirects,
+                    || {
+                        let proxy = configured_proxy("all", &route.uri().to_string())?;
+                        Ok(if let Some(header) = route.basic_auth() {
+                            proxy.custom_http_auth(header.clone())
+                        } else if let Some((user, password)) = route.raw_auth() {
+                            proxy.basic_auth(user, password)
+                        } else {
+                            proxy
+                        })
+                    },
+                );
             }
+        }
+        if !follow_redirects {
+            return Ok(self.no_redirect_client.clone());
         }
         Ok(if credentialed {
             self.credentialed_client.clone()
@@ -660,6 +710,7 @@ impl Network {
     fn proxy_client(
         &self,
         key: ProxyKey,
+        follow_redirects: bool,
         make_proxy: impl FnOnce() -> Result<reqwest::Proxy, NetworkError>,
     ) -> Result<reqwest::Client, NetworkError> {
         if let Ok(cache) = self.proxied.lock() {
@@ -668,16 +719,22 @@ impl Network {
             }
         }
         let configured = make_proxy()?;
-        let client = build_client(
-            &self.outgoing,
-            Some(configured),
+        let policy = if follow_redirects {
             engine_redirect_policy(
                 self.outgoing.max_redirects,
                 None,
                 self.engine_hosts.clone(),
                 false,
-            ),
+            )
+        } else {
+            reqwest::redirect::Policy::none()
+        };
+        let client = build_client_inner(
+            &self.outgoing,
+            Some(configured),
+            policy,
             None,
+            !follow_redirects,
         )?;
         if let Ok(mut cache) = self.proxied.lock() {
             cache.insert(key, client.clone());
@@ -850,7 +907,12 @@ impl Network {
                 ));
             }
             (
-                self.client_for(&url, proxy, has_credentials(&request, &url))?,
+                self.client_for_redirect(
+                    &url,
+                    proxy,
+                    has_credentials(&request, &url),
+                    !request.keep_redirect_cookies,
+                )?,
                 None,
             )
         };
@@ -1053,19 +1115,11 @@ impl Network {
         }
     }
 
-    async fn send(
+    fn request_headers(
         &self,
-        client: reqwest::Client,
         request: &EngineRequest,
-        timeout: Duration,
-        max_bytes: usize,
         revalidation: Option<&Revalidation>,
-    ) -> Result<EngineResponse, NetworkError> {
-        let method = match request.method {
-            Method::Get => reqwest::Method::GET,
-            Method::Post => reqwest::Method::POST,
-        };
-        self.wait_for_host_slot(&request.url, timeout).await?;
+    ) -> HeaderMap {
         let mut headers = self.default_headers();
         // Hosts that publish an API policy ask clients to name themselves, so
         // they never see the browser-like rotation. Hosts that refuse a
@@ -1089,7 +1143,6 @@ impl Network {
                 headers.insert(reqwest::header::COOKIE, value);
             }
         }
-
         if let Some(revalidation) = revalidation {
             if let Some(etag) = &revalidation.etag {
                 if let Ok(value) = HeaderValue::from_str(etag) {
@@ -1102,6 +1155,30 @@ impl Network {
                 }
             }
         }
+        headers
+    }
+
+    async fn send(
+        &self,
+        client: reqwest::Client,
+        request: &EngineRequest,
+        timeout: Duration,
+        max_bytes: usize,
+        revalidation: Option<&Revalidation>,
+    ) -> Result<EngineResponse, NetworkError> {
+        self.wait_for_host_slot(&request.url, timeout).await?;
+        if request.keep_redirect_cookies {
+            let send = self.send_following_redirects(client, request, max_bytes, revalidation);
+            return match tokio::time::timeout(timeout, send).await {
+                Ok(result) => result,
+                Err(_) => Err(NetworkError::Timeout),
+            };
+        }
+        let method = match request.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+        };
+        let headers = self.request_headers(request, revalidation);
 
         let mut builder = client.request(method, &request.url).headers(headers);
         if let Some(json) = &request.json {
@@ -1148,6 +1225,130 @@ impl Network {
             Err(_) => Err(NetworkError::Timeout),
         }
     }
+
+    /// Follow a short redirect chain while preserving the cookies the chain
+    /// sets, in a jar scoped to this one request. The normal engine clients
+    /// keep reqwest's automatic redirects and a shared client; this is opt-in
+    /// for hosts whose redirect bounce is the authentication step.
+    async fn send_following_redirects(
+        &self,
+        client: reqwest::Client,
+        request: &EngineRequest,
+        max_bytes: usize,
+        revalidation: Option<&Revalidation>,
+    ) -> Result<EngineResponse, NetworkError> {
+        let mut current = reqwest::Url::parse(&request.url)
+            .map_err(|error| NetworkError::Build(error.to_string()))?;
+        let base_headers = self.request_headers(request, revalidation);
+        let mut credentialed = has_credentials(request, &current);
+        let max_redirects = self.outgoing.max_redirects.min(5);
+        let mut cookies: Vec<RedirectCookie> = Vec::new();
+        let mut method = request.method;
+        let mut redirects = 0usize;
+        loop {
+            let mut headers = base_headers.clone();
+            let jar = cookies
+                .iter()
+                .filter(|cookie| cookie.matches(&current))
+                .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+                .collect::<Vec<_>>();
+            if !jar.is_empty() {
+                let combined = match headers
+                    .get(reqwest::header::COOKIE)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(existing) => format!("{existing}; {}", jar.join("; ")),
+                    None => jar.join("; "),
+                };
+                if let Ok(value) = HeaderValue::from_str(&combined) {
+                    headers.insert(reqwest::header::COOKIE, value);
+                }
+            }
+            let reqwest_method = match method {
+                Method::Get => reqwest::Method::GET,
+                Method::Post => reqwest::Method::POST,
+            };
+            let mut builder = client
+                .request(reqwest_method, current.clone())
+                .headers(headers);
+            if method == Method::Post {
+                if let Some(json) = &request.json {
+                    builder = builder.json(json);
+                } else {
+                    builder = builder.form(&request.form);
+                }
+            }
+            let mut response = builder.send().await.map_err(|error| {
+                if error.is_timeout() {
+                    NetworkError::Timeout
+                } else {
+                    NetworkError::Transport(error.without_url().to_string())
+                }
+            })?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+            {
+                if redirects >= max_redirects {
+                    return Err(NetworkError::Transport("too many redirects".into()));
+                }
+                let target = current.join(location).map_err(|error| {
+                    NetworkError::Transport(format!("invalid redirect target: {error}"))
+                })?;
+                credentialed |= url_has_credentials(&current);
+                if credentialed && !is_same_origin(Some(&current), &target) {
+                    return Err(NetworkError::Transport(
+                        "credentialed requests require same-origin redirects".into(),
+                    ));
+                }
+                let through_proxy = if self.outgoing.proxies.is_empty() {
+                    proxy_destination(&target).map_or(true, |destination| {
+                        self.system_proxy.intercept(&destination).is_some()
+                    })
+                } else {
+                    true
+                };
+                if !redirect_allowed(Some(&current), &target, through_proxy, &self.engine_hosts) {
+                    return Err(NetworkError::Transport(
+                        "redirect target is not an allowed destination".into(),
+                    ));
+                }
+                collect_redirect_cookies(&mut cookies, &response, &current);
+                if method == Method::Post && matches!(status, 301..=303) {
+                    method = Method::Get;
+                }
+                redirects += 1;
+                current = target;
+                continue;
+            }
+            let final_url = response.url().to_string();
+            let mut response_headers = BTreeMap::new();
+            for (name, value) in response.headers().iter() {
+                if let Ok(value) = value.to_str() {
+                    response_headers.insert(name.as_str().to_lowercase(), value.to_string());
+                }
+            }
+            let body =
+                read_capped_body(&mut response, max_bytes)
+                    .await
+                    .map_err(|error| match error {
+                        CappedReadError::Transport(error) => {
+                            NetworkError::Transport(error.without_url().to_string())
+                        }
+                        CappedReadError::TooLarge => NetworkError::TooLarge(max_bytes),
+                    })?;
+            return Ok(EngineResponse {
+                status,
+                final_url,
+                headers: response_headers,
+                body: std::sync::Arc::new(body),
+            });
+        }
+    }
 }
 
 fn cached_response(cached: CachedResponse) -> EngineResponse {
@@ -1182,6 +1383,94 @@ impl Revalidation {
                 etag,
                 last_modified,
             })
+        }
+    }
+}
+
+/// A cookie collected from an intermediate redirect response. The jar lives
+/// only for one request's redirect chain, and each cookie is bound to the
+/// domain that set it.
+#[derive(Clone, Debug)]
+struct RedirectCookie {
+    domain: String,
+    name: String,
+    value: String,
+    secure: bool,
+}
+
+impl RedirectCookie {
+    fn matches(&self, url: &reqwest::Url) -> bool {
+        if self.secure && url.scheme() != "https" {
+            return false;
+        }
+        let Some(host) = url
+            .host_str()
+            .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+        else {
+            return false;
+        };
+        host == self.domain || host.ends_with(&format!(".{}", self.domain))
+    }
+}
+
+/// Store the `Set-Cookie` values of one redirect response in the chain jar.
+fn collect_redirect_cookies(
+    cookies: &mut Vec<RedirectCookie>,
+    response: &reqwest::Response,
+    request_url: &reqwest::Url,
+) {
+    let Some(host) = request_url
+        .host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+    else {
+        return;
+    };
+    for raw in response.headers().get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = raw.to_str() else { continue };
+        let mut parts = raw.split(';');
+        let Some(pair) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        let mut domain = host.clone();
+        let mut secure = false;
+        for attribute in parts {
+            let attribute = attribute.trim();
+            if attribute.eq_ignore_ascii_case("secure") {
+                secure = true;
+                continue;
+            }
+            if let Some((key, value)) = attribute.split_once('=')
+                && key.trim().eq_ignore_ascii_case("domain")
+            {
+                let candidate = value.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !candidate.is_empty()
+                    && (host == candidate || host.ends_with(&format!(".{candidate}")))
+                {
+                    domain = candidate;
+                }
+            }
+        }
+        if let Some(existing) = cookies
+            .iter_mut()
+            .find(|cookie| cookie.name == name && cookie.domain == domain)
+        {
+            existing.value = value.to_string();
+            existing.secure = secure;
+        } else {
+            cookies.push(RedirectCookie {
+                domain,
+                name: name.to_string(),
+                value: value.to_string(),
+                secure,
+            });
         }
     }
 }
@@ -1772,6 +2061,129 @@ mod tests {
         fn at(&self, index: usize) -> ConditionalHeaders {
             self.0.lock().unwrap()[index].clone()
         }
+    }
+
+    #[test]
+    fn redirect_cookies_are_scoped_to_their_domain_and_scheme() {
+        let cookie = RedirectCookie {
+            domain: "search.yahoo.com".into(),
+            name: "YBV".into(),
+            value: "v0.2".into(),
+            secure: true,
+        };
+        let parse = |url| reqwest::Url::parse(url).unwrap();
+        assert!(cookie.matches(&parse("https://search.yahoo.com/search?p=x")));
+        assert!(!cookie.matches(&parse("http://search.yahoo.com/search?p=x")));
+        assert!(!cookie.matches(&parse("https://evil.example/search?p=x")));
+        assert!(!cookie.matches(&parse("https://search.yahoo.com.evil.example/")));
+    }
+
+    #[tokio::test]
+    async fn opt_in_redirect_cookies_complete_a_cookie_challenge_chain() {
+        use axum::http::{HeaderMap, StatusCode, header};
+        use axum::response::{IntoResponse, Response};
+        use axum::{Router, routing::get};
+
+        async fn start() -> Response {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [
+                    (header::LOCATION, "/bounce"),
+                    (header::SET_COOKIE, "YBV=v0.1; Path=/"),
+                ],
+            )
+                .into_response()
+        }
+
+        async fn bounce(headers: HeaderMap) -> Response {
+            let cookie = headers
+                .get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if cookie.contains("YBV=v0.1") && !cookie.contains("YBV=v0.2") {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [
+                        (header::LOCATION, "/final"),
+                        (header::SET_COOKIE, "YBV=v0.2; Path=/"),
+                    ],
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [
+                        (header::LOCATION, "/bounce?loop=1"),
+                        (header::SET_COOKIE, "YBV=v0.1; Path=/"),
+                    ],
+                )
+                    .into_response()
+            }
+        }
+
+        async fn final_page(headers: HeaderMap) -> Response {
+            let cookie = headers
+                .get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if cookie.contains("YBV=v0.2") {
+                (StatusCode::OK, "parsed").into_response()
+            } else {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, "/bounce?loop=1")],
+                )
+                    .into_response()
+            }
+        }
+
+        let app = Router::new()
+            .route("/start", get(start))
+            .route("/bounce", get(bounce))
+            .route("/final", get(final_page));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let start_url = format!("{base}/start");
+        let mut network = network_for_test_engine(&start_url);
+        network.retries = 0;
+
+        let response = network
+            .fetch(
+                EngineRequest::get(&start_url).keep_redirect_cookies(),
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.text(), "parsed");
+        assert_eq!(response.final_url, format!("{base}/final"));
+
+        // A second request gets a fresh jar rather than the previous chain's
+        // final cookie, so the challenge is replayed from the first hop.
+        let second = network
+            .fetch(
+                EngineRequest::get(&start_url).keep_redirect_cookies(),
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.text(), "parsed");
+
+        // Without the opt-in the shared client does not keep redirect cookies.
+        let plain = network
+            .fetch(
+                EngineRequest::get(&start_url),
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(plain, Err(NetworkError::Transport(_))));
+        server.abort();
     }
 
     #[tokio::test]

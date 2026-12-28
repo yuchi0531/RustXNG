@@ -2,8 +2,10 @@
 //!
 //! Upstream set an `sB` cookie for language and safesearch, but the live
 //! gateway loops redirects and returns HTTP 500 whenever that cookie is sent;
-//! language and safesearch now travel as query parameters instead. YBV is not
-//! handled here.
+//! language and safesearch now travel as query parameters instead. The search
+//! URL itself answers with a 307 chain that sets `YBV` and only reaches the
+//! results HTML when that cookie is sent back, so the request opts into a
+//! per-request redirect cookie jar.
 // engine-id: yahoo
 
 use std::sync::Arc;
@@ -134,7 +136,7 @@ impl Engine for Yahoo {
             domain(&region),
             query_string(&pairs)
         );
-        Ok(EngineRequest::get(url))
+        Ok(EngineRequest::get(url).keep_redirect_cookies())
     }
 
     fn parse(
@@ -229,6 +231,7 @@ mod tests {
         assert!(request.url.contains("vl=lang_ja"));
         assert!(request.url.contains("vm=r"));
         assert!(request.cookies.is_empty(), "the sB cookie breaks Yahoo");
+        assert!(request.keep_redirect_cookies);
         let mut german = query("rust");
         german.locale = "de-DE".to_string();
         let request = engine().build_request(&german, 1).unwrap();

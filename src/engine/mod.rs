@@ -47,6 +47,9 @@ pub struct EngineRequest {
     /// `application/json` body.
     pub json: Option<serde_json::Value>,
     pub cookies: Vec<(String, String)>,
+    /// Keep Set-Cookie values from intermediate redirects for this request
+    /// only, so hosts that bounce through a cookie challenge can answer.
+    pub keep_redirect_cookies: bool,
 }
 
 impl EngineRequest {
@@ -58,6 +61,7 @@ impl EngineRequest {
             form: Vec::new(),
             json: None,
             cookies: Vec::new(),
+            keep_redirect_cookies: false,
         }
     }
 
@@ -93,6 +97,14 @@ impl EngineRequest {
 
     pub fn cookie(mut self, name: &str, value: &str) -> Self {
         self.cookies.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// Persist `Set-Cookie` values from this request's redirect chain in a
+    /// fresh in-memory jar scoped to the chain (never shared with other
+    /// requests or engines).
+    pub fn keep_redirect_cookies(mut self) -> Self {
+        self.keep_redirect_cookies = true;
         self
     }
 }
