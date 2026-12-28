@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: RustXNG HTTP API
-  version: 1.5.0
+  version: 1.6.1
   description: >
     The machine-readable (JSON-returning) routes of the RustXNG HTTP API.
 
@@ -445,6 +445,9 @@ components:
             - closed
             - open
             - half_open
+          description: >-
+            JSON uses snake_case (`half_open`); human-readable `/stats` and
+            unresponsive-engine reasons render `half-open`.
         circuit_open_for:
           type: number
           minimum: 0
@@ -484,6 +487,9 @@ components:
             - closed
             - open
             - half_open
+          description: >-
+            JSON uses snake_case (`half_open`); human-readable `/stats` and
+            unresponsive-engine reasons render `half-open`.
     Readiness:
       type: object
       required:
@@ -1401,6 +1407,9 @@ components:
             - sse
             - ndjson
           description: Setting it also enables stream
+        accept_language:
+          type: string
+          description: Explicit Accept-Language preference for page reads
     ResearchSource:
       type: object
       required:
@@ -1437,6 +1446,18 @@ components:
           type: string
           format: date-time
           description: When the page was read. Omitted for snippet-only sources
+        read_status:
+          type: string
+          enum:
+            - full
+            - snippet_only
+            - fallback_snippet
+          description: >-
+            Outcome of reading this source page; fallback_snippet means a read
+            was attempted and fell back to the search snippet
+        read_error:
+          type: string
+          description: Short failure reason when read_status is fallback_snippet
     BudgetUsage:
       type: object
       required:
@@ -1778,6 +1799,43 @@ components:
         maxLength: 2048
       description: The query. Empty is a 400. Over 2048 characters is a 400.
 paths:
+  /:
+    get:
+      operationId: getIndex
+      summary: Search form or search
+      description: >-
+        Serves the HTML search form when `q` is absent or blank. When `q` is
+        non-empty, delegates directly to the same search handler as `GET
+        /search` (HTML by default, or `format=json`/`csv`/`rss`).
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 2048
+          description: Optional search query; omitted or blank renders the form.
+        - name: mode
+          in: query
+          required: false
+          allowEmptyValue: true
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/SearchMode'
+              - type: string
+                enum:
+                  - ''
+          description: Optional search mode hint for the form or delegated search.
+      responses:
+        '200':
+          description: Search form HTML, or search results when `q` is set.
+          content:
+            text/html:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
   /search:
     get:
       operationId: getSearch
@@ -2241,6 +2299,15 @@ paths:
             minimum: 1
             maximum: 200
           description: Upper bound on returned records (default 200)
+        - name: text_limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200000
+          description: >-
+            Maximum prose characters kept in the `document` fallback record
+            (clamped to 1..=200000).
         - name: accept_language
           in: query
           schema:
@@ -2389,8 +2456,26 @@ paths:
                 $ref: '#/components/schemas/Error'
         '429':
           description: Limiter
+        '500':
+          description: Response serialization or blocking task failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '502':
           description: Fetch failure
+        '503':
+          description: The scrape concurrency limit is reached ("the server is too busy")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: The scrape did not finish within the 60s deadline
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
     post:
       operationId: postScrape
       summary: Batch fetch of several pages
@@ -2401,7 +2486,13 @@ paths:
         seconds. Duplicate entries for the same URL share one fetch and the
         results are
 
-        duplicated in request order.
+        duplicated in request order. Combined `markdown` and `raw` output across
+        the batch
+
+        is capped at 16 MiB (`MAX_BATCH_OUTPUT_BYTES`), truncating on UTF-8
+        boundaries and
+
+        setting `truncated` / `truncated_by_budget` when cut.
 
         A single failure only marks that URL `status: "error"`; the batch does
         not fail.
@@ -2719,6 +2810,11 @@ paths:
               - sse
               - ndjson
           description: Setting it also enables stream. An unknown value is a 400
+        - name: accept_language
+          in: query
+          schema:
+            type: string
+          description: Explicit Accept-Language preference for page reads
       responses:
         '200':
           description: Research report. When the budget ran out, `status` is partial
@@ -2735,7 +2831,9 @@ paths:
                 type: string
                 description: One event per line
         '400':
-          description: q empty or too long, bad depth/max_tokens/tokenizer/stream_format
+          description: >-
+            q empty or too long, bad
+            depth/max_tokens/tokenizer/stream_format/accept_language
           content:
             application/json:
               schema:
@@ -2781,7 +2879,8 @@ paths:
                 description: One event per line
         '400':
           description: >-
-            question empty or too long, bad depth/max_tokens/tokenizer, wrong
+            question empty or too long, bad
+            depth/max_tokens/tokenizer/stream_format/accept_language, wrong
             field types
           content:
             application/json:
@@ -2960,7 +3059,16 @@ paths:
         an
 
         `Mcp-Session-Id` header that every later request of that session must
-        replay.
+        replay. At most 64 concurrent sessions are kept (`MAX_SESSIONS`). Under
+        stateless
+
+        MCP `2026-07-28`, each HTTP request builds a fresh server sharing a
+        bounded
+
+        `stateless_seen` URL ring across stateless requests only; sessionful
+        clients stay
+
+        isolated. Configure `mcp.auth_token` in multi-user deployments.
 
         Responses are `application/json` or `text/event-stream`; notifications
         answer 202

@@ -2743,8 +2743,8 @@ impl<'a> Renderer<'a> {
         };
         match anchor.url {
             Some(url) if !self.line[anchor.at + 1..].trim().is_empty() => {
-                self.line
-                    .push_str(&format!("]({})", link_destination(&url)));
+                self.line.push(']');
+                push_link_destination(&mut self.line, &url);
             }
             Some(_) => {
                 // No link text: drop the `[` rather than emit `[](u)`.
@@ -2767,8 +2767,10 @@ impl<'a> Renderer<'a> {
             .attr("alt")
             .map(|alt| escape_text(&normalise(alt)))
             .unwrap_or_default();
-        self.line
-            .push_str(&format!("![{alt}]({})", link_destination(&url)));
+        self.line.push_str("![");
+        self.line.push_str(&alt);
+        self.line.push(']');
+        push_link_destination(&mut self.line, &url);
     }
 
     fn list_item(&mut self, element: &ElementRef<'_>) {
@@ -2872,20 +2874,31 @@ fn escape_leading(text: &str) -> String {
 
 /// A link destination: `](url)` breaks on a literal `)` or space, which URLs
 /// may legally carry — the `<>` form is immune to both.
-fn link_destination(url: &str) -> String {
+fn push_link_destination(line: &mut String, url: &str) {
+    line.push('(');
     if url.contains(['(', ')', ' ']) {
-        format!("<{url}>")
+        line.push('<');
+        line.push_str(url);
+        line.push('>');
     } else {
-        url.to_string()
+        line.push_str(url);
     }
+    line.push(')');
+}
+
+macro_rules! metadata_selector {
+    ($css:literal) => {{
+        static SELECTOR: std::sync::OnceLock<scraper::Selector> = std::sync::OnceLock::new();
+        SELECTOR.get_or_init(|| scraper::Selector::parse($css).expect("static metadata selector"))
+    }};
 }
 
 /// The URL relative addresses resolve against: a declared `<base href>`
 /// wins over the served URL, exactly like a browser.
 pub(crate) fn document_base(html: &Html, served: &str) -> Option<url::Url> {
     let served = url::Url::parse(served).ok()?;
-    let selector = scraper::Selector::parse("head base[href]").ok()?;
-    html.select(&selector)
+    let selector = metadata_selector!("head base[href]");
+    html.select(selector)
         .find_map(|element| element.value().attr("href"))
         .map_or(Some(served.clone()), |href| served.join(href).ok())
 }
@@ -2903,8 +2916,8 @@ fn resolve_link(base: Option<&url::Url>, value: &str) -> Option<String> {
 /// The page's `<title>`, or its `og:title` when the element is empty.
 /// `head > title` scopes out SVG `<title>` elements in the body.
 pub(crate) fn page_title(html: &Html) -> Option<String> {
-    let title = scraper::Selector::parse("head title").ok()?;
-    html.select(&title)
+    let title = metadata_selector!("head title");
+    html.select(title)
         .find_map(|element| {
             let text = normalise(&element.text().collect::<String>());
             (!text.is_empty()).then_some(text)
@@ -2915,8 +2928,8 @@ pub(crate) fn page_title(html: &Html) -> Option<String> {
 /// The page's `meta[name=description]`, or `og:description`. The `name`
 /// attribute is compared case-insensitively like robots parsers do.
 pub(crate) fn meta_description(html: &Html) -> Option<String> {
-    let selector = scraper::Selector::parse("meta[name]").ok()?;
-    html.select(&selector)
+    let selector = metadata_selector!("meta[name]");
+    html.select(selector)
         .filter(|element| {
             element
                 .value()
@@ -2932,9 +2945,13 @@ pub(crate) fn meta_description(html: &Html) -> Option<String> {
 
 /// A `meta[property]` or `meta[name]` content value, first match wins.
 fn meta_property(html: &Html, name: &str) -> Option<String> {
-    let selector =
-        scraper::Selector::parse(&format!("meta[property='{name}'],meta[name='{name}']")).ok()?;
-    html.select(&selector).find_map(|element| {
+    let selector = metadata_selector!("meta[property],meta[name]");
+    html.select(selector).find_map(|element| {
+        if element.value().attr("property") != Some(name)
+            && element.value().attr("name") != Some(name)
+        {
+            return None;
+        }
         let text = normalise(element.value().attr("content")?);
         (!text.is_empty()).then_some(text)
     })
@@ -2969,11 +2986,9 @@ pub(crate) fn page_modified(html: &Html) -> Option<String> {
 /// `<link rel=alternate type="application/rss+xml|atom+xml|feed+json">`,
 /// resolved like links, deduplicated, at most 8.
 pub(crate) fn feed_links(html: &Html, base: Option<&url::Url>) -> Vec<String> {
-    let Ok(selector) = scraper::Selector::parse("link[rel]") else {
-        return Vec::new();
-    };
+    let selector = metadata_selector!("link[rel]");
     let mut seen = std::collections::BTreeSet::new();
-    html.select(&selector)
+    html.select(selector)
         .filter(|element| {
             element.value().attr("rel").is_some_and(|rel| {
                 rel.split_whitespace()
@@ -3002,10 +3017,8 @@ pub(crate) fn language_alternates(
     html: &Html,
     base: Option<&url::Url>,
 ) -> std::collections::BTreeMap<String, String> {
-    let Ok(selector) = scraper::Selector::parse("link[rel][hreflang]") else {
-        return std::collections::BTreeMap::new();
-    };
-    html.select(&selector)
+    let selector = metadata_selector!("link[rel][hreflang]");
+    html.select(selector)
         .filter(|element| {
             element.value().attr("rel").is_some_and(|rel| {
                 rel.split_whitespace()
@@ -3133,8 +3146,8 @@ fn refresh_parts(content: &str) -> Vec<&str> {
 /// target: following it would loop on the same page. Resolved like a link,
 /// so `javascript:` targets never reach the fetcher.
 pub(crate) fn meta_refresh_target(html: &Html, base: Option<&url::Url>) -> Option<String> {
-    let selector = scraper::Selector::parse("meta[http-equiv]").ok()?;
-    html.select(&selector)
+    let selector = metadata_selector!("meta[http-equiv]");
+    html.select(selector)
         .filter(|element| {
             element
                 .value()
@@ -3171,8 +3184,8 @@ pub(crate) fn lead_image(html: &Html, base: Option<&url::Url>) -> Option<String>
 /// The declared canonical URL of the page, resolved like a link. `rel` is a
 /// token list compared case-insensitively: `rel="Canonical alternate"` counts.
 pub(crate) fn canonical_url(html: &Html, base: Option<&url::Url>) -> Option<String> {
-    let selector = scraper::Selector::parse("link[rel]").ok()?;
-    html.select(&selector)
+    let selector = metadata_selector!("link[rel]");
+    html.select(selector)
         .filter(|element| {
             element.value().attr("rel").is_some_and(|rel| {
                 rel.split_whitespace()
@@ -3185,8 +3198,8 @@ pub(crate) fn canonical_url(html: &Html, base: Option<&url::Url>) -> Option<Stri
 
 /// The page's declared language from `<html lang>`, when present.
 pub(crate) fn page_language(html: &Html) -> Option<String> {
-    let selector = scraper::Selector::parse("html[lang]").ok()?;
-    html.select(&selector)
+    let selector = metadata_selector!("html[lang]");
+    html.select(selector)
         .find_map(|element| element.value().attr("lang"))
         .map(|lang| lang.trim().to_string())
         .filter(|lang| !lang.is_empty())

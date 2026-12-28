@@ -202,7 +202,7 @@ Fetches validate the destination and every redirect against non-public IP ranges
 - **Docker** (Linux AMD64 / ARM64, [GHCR](https://github.com/orgs/RustXNG/packages/container/package/rustxng)):
 
   <!-- x-release-please-start-version -->
-  Use `latest` for stable releases, or pin a version tag such as `ghcr.io/rustxng/rustxng:1.5.0`:
+  Use `latest` for stable releases, or pin a version tag such as `ghcr.io/rustxng/rustxng:1.6.1`:
   <!-- x-release-please-end -->
 
   ```bash
@@ -227,7 +227,7 @@ Select the source set with `--profile` (default: `standard`):
 
 | Profile | Command | Sources | External search |
 | --- | --- | --- | --- |
-| `standard` | `rustxng` | 41 keyless entries (39 external documented API/RSS/JSON endpoints plus 2 local sources: the built-in documentation catalog and identifier resolver), plus local indexes. | Yes |
+| `standard` | `rustxng` | 45 keyless entries (43 external documented API/RSS/JSON endpoints plus 2 local sources: the built-in documentation catalog and identifier resolver), plus local indexes. | Yes |
 | `clean` | `rustxng --profile clean` | Local crawl (`rustxng-index`) and Wikipedia dump (`rustxng-wikidump`) indexes only. | No |
 | `full` | `rustxng --profile full` | All `standard` sources plus policy-reviewed optional BYOK/API sources (for example, billed Exa Search when `EXA_API_KEY` is set). No prohibited or unreviewed HTML scrapers are enabled by default. | Yes |
 

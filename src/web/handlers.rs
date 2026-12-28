@@ -45,7 +45,7 @@ pub struct SearchParams {
     pub enabled_plugins: Option<String>,
     pub disabled_plugins: Option<String>,
     pub image_proxy: Option<String>,
-    /// \`full=1\` returns the rich JSON with timings and counters.
+    /// `full=1` returns the rich JSON with timings and counters.
     pub full: Option<String>,
     /// Agent-facing extension: explain the ranking in JSON responses.
     pub explain: Option<String>,
@@ -447,22 +447,10 @@ async fn run_search(
         max_results: params.max_results.map(|limit| limit.clamp(1, 200)),
         include_domains: split_param(params.include_domains.as_deref()).unwrap_or_default(),
         exclude_domains: split_param(params.exclude_domains.as_deref()).unwrap_or_default(),
-        include_raw_content: params
-            .include_raw_content
-            .as_deref()
-            .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
-            .unwrap_or(false),
+        include_raw_content: truthy_flag(params.include_raw_content.as_deref()),
         accept_language,
-        strict_engines: params
-            .strict_engines
-            .as_deref()
-            .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
-            .unwrap_or(false),
-        explain: params
-            .explain
-            .as_deref()
-            .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
-            .unwrap_or(false),
+        strict_engines: truthy_flag(params.strict_engines.as_deref()),
+        explain: truthy_flag(params.explain.as_deref()),
         site_retry_done: false,
         strategy: match params.strategy.as_deref() {
             Some("staged") => crate::settings::SearchStrategy::Staged,
@@ -490,11 +478,7 @@ async fn run_search(
             // Suspensions live in the engine runtime state, not in the
             // response, so the views are derived from the searcher.
             let suspended = super::suspended_engine_views(state.searcher.as_ref());
-            let full = params
-                .full
-                .as_deref()
-                .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
-                .unwrap_or(false);
+            let full = truthy_flag(params.full.as_deref());
             if include_evidence || budget.info().is_some() {
                 let options = super::feeds::JsonOptions {
                     full,
@@ -718,6 +702,7 @@ pub async fn autocompleter(
     peer: ClientAddr,
     headers: HeaderMap,
 ) -> Response {
+    // Use the interactive HTML window so typing suggestions do not hit the 4/hr API_WINDOW.
     if let Some(response) = limiter_response(
         &state,
         "json",
@@ -1450,6 +1435,8 @@ pub struct ResearchParams {
     pub stream: Option<String>,
     /// `sse` or `ndjson`; also turns streaming on.
     pub stream_format: Option<String>,
+    /// Explicit Accept-Language preference for page reads.
+    pub accept_language: Option<String>,
 }
 
 /// `GET /research`: plan sub-queries, search, read pages and (when an LLM is
@@ -1493,8 +1480,19 @@ pub async fn research(
             .then(|| flag_enabled(&params.include_evidence)),
         stream: flag_enabled(&params.stream),
         stream_format,
+        accept_language: params.accept_language,
     };
     super::research_api::respond(&state, request, &peer, &headers).await
+}
+
+/// Parses a non-strict truthy query flag (`1`, `true`, `on`, `yes`).
+fn truthy_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
 }
 
 /// `GET /healthz`.
@@ -1752,6 +1750,33 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("42")
         );
+    }
+
+    #[tokio::test]
+    async fn autocompleter_rate_limits_with_json_without_burning_api_window() {
+        let mut state = AppState::new(Searcher::new(Settings::defaults()).expect("searcher"));
+        state.limiter = std::sync::Arc::new(super::super::limiter::Limiter::new(
+            true,
+            std::time::Duration::from_secs(60),
+            1,
+        ));
+        let call = || {
+            autocompleter(
+                State(state.clone()),
+                Query(AutocompleteParams::default()),
+                ClientAddr(Some("203.0.113.7".parse().unwrap())),
+                HeaderMap::new(),
+            )
+        };
+        assert_eq!(call().await.status(), StatusCode::OK);
+        let refused = call().await;
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(refused.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("\"error\""), "{body}");
+        assert!(!body.contains("API_WINDOW"), "{body}");
     }
 
     #[test]

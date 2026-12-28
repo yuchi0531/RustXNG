@@ -174,6 +174,8 @@ stdio の設定例:
 | `scrape_page` | `search` が返した URL から Markdown・メタデータ・リンク・レコード・フィンガープリントを取得。 |
 | `research` | 複数クエリ検索とページ読解・重複除去を行い、`depth >= 2` で根拠を含める。 |
 
+MCP の `initialize` の `instructions` は、有効なプロファイルと実際に回答できる検索元で始まります（例: `Profile: clean. External engines: not used (local-only); local indexes: none.`）。
+
 <details>
 <summary>HTTP トランスポート・トークン予算・安全制限</summary>
 
@@ -200,7 +202,7 @@ auth_token = "change-me"
 - **Docker**（Linux AMD64 / ARM64、[GHCR](https://github.com/orgs/RustXNG/packages/container/package/rustxng)）:
 
   <!-- x-release-please-start-version -->
-  安定版は `latest`、版固定は `ghcr.io/rustxng/rustxng:1.5.0` のように指定します。
+  安定版は `latest`、版固定は `ghcr.io/rustxng/rustxng:1.6.1` のように指定します。
   <!-- x-release-please-end -->
 
   ```bash
@@ -225,7 +227,7 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 | プロファイル | コマンド | 検索元 | 外部検索 |
 | --- | --- | --- | --- |
-| `standard` | `rustxng` | キー不要の 41 エントリ（文書化された API・RSS・JSON の外部 39 件＋内蔵の公式文書カタログ・識別子リゾルバーのローカル 2 件）とローカル索引。 | あり |
+| `standard` | `rustxng` | キー不要の 45 エントリ（文書化された API・RSS・JSON の外部 43 件＋内蔵の公式文書カタログ・識別子リゾルバーのローカル 2 件）とローカル索引。 | あり |
 | `clean` | `rustxng --profile clean` | クロール索引（`rustxng-index`）と Wikipedia ダンプ索引（`rustxng-wikidump`）のみ。 | なし |
 | `full` | `rustxng --profile full` | `standard` の全検索元に加え、利用条件を確認済みの任意の BYOK/API 検索元（例: `EXA_API_KEY` 設定時の有料 Exa Search）。禁止・未確認の HTML スクレイパーは既定で有効になりません。 | あり |
 

@@ -689,11 +689,14 @@ pub fn content_fingerprint(text: &str) -> u64 {
 
 /// A snippet for result lists: the first sentences of the readable text.
 pub fn snippet(text: &str, max_chars: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= max_chars {
-        return collapsed;
+    let mut chars = text
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()));
+    let cut: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        return cut;
     }
-    let cut: String = collapsed.chars().take(max_chars).collect();
     // Prefer ending at a sentence or word boundary.
     let end = cut
         .rfind(['。', '.', '!', '?'])

@@ -174,6 +174,8 @@ stdio 설정 예:
 | `scrape_page` | `search`가 반환한 URL의 Markdown, 메타데이터, 링크, 레코드, 핑거프린트 반환. |
 | `research` | 다중 쿼리 검색, 본문 읽기, 중복 제거를 수행하며 `depth >= 2`에서 근거 포함. |
 
+MCP `initialize`의 `instructions`는 활성 프로필과 실제로 응답 가능한 검색원으로 시작합니다(예: `Profile: clean. External engines: not used (local-only); local indexes: none.`).
+
 <details>
 <summary>HTTP 전송, 토큰 예산, 안전 제한</summary>
 
@@ -200,7 +202,7 @@ auth_token = "change-me"
 - **Docker**(Linux AMD64 / ARM64, [GHCR](https://github.com/orgs/RustXNG/packages/container/package/rustxng)):
 
   <!-- x-release-please-start-version -->
-  안정 버전은 `latest`, 버전 고정은 `ghcr.io/rustxng/rustxng:1.5.0`처럼 지정하세요.
+  안정 버전은 `latest`, 버전 고정은 `ghcr.io/rustxng/rustxng:1.6.1`처럼 지정하세요.
   <!-- x-release-please-end -->
 
   ```bash
@@ -225,7 +227,7 @@ curl --fail --get 'http://127.0.0.1:29483/search' \
 
 | 프로필 | 명령 | 검색원 | 외부 검색 |
 | --- | --- | --- | --- |
-| `standard` | `rustxng` | 키 없는 항목 41개(문서화된 API·RSS·JSON 외부 39개 + 내장 공식 문서 카탈로그·식별자 리졸버 로컬 2개)와 로컬 색인. | 있음 |
+| `standard` | `rustxng` | 키 없는 항목 45개(문서화된 API·RSS·JSON 외부 43개 + 내장 공식 문서 카탈로그·식별자 리졸버 로컬 2개)와 로컬 색인. | 있음 |
 | `clean` | `rustxng --profile clean` | 크롤 색인(`rustxng-index`)과 Wikipedia 덤프 색인(`rustxng-wikidump`)만 사용. | 없음 |
 | `full` | `rustxng --profile full` | `standard`의 모든 검색원에 이용 조건을 검토한 선택적 BYOK/API 검색원을 추가(예: `EXA_API_KEY` 설정 시 유료 Exa Search). 금지되거나 미검토된 HTML 스크레이퍼는 기본으로 활성화되지 않습니다. | 있음 |
 

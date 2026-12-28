@@ -173,11 +173,17 @@ impl SessionManager for BoundedSessions {
     }
 }
 
-/// Constant-time check so a wrong key's length or prefix leaks nothing through
-/// response timing.
+/// Constant-time check matching RFC 7235 case-insensitive `Bearer` scheme.
 fn token_matches(header: &str, expected: &str) -> bool {
-    let given = Sha256::digest(header.as_bytes());
-    let want = Sha256::digest(format!("Bearer {expected}").as_bytes());
+    let Some((scheme, token)) = header.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    // Hash both sides so length or prefix differences do not leak via timing.
+    let given = Sha256::digest(token.as_bytes());
+    let want = Sha256::digest(expected.as_bytes());
     given
         .iter()
         .zip(want.iter())
@@ -210,7 +216,10 @@ async fn protect(
         } else {
             (
                 axum::http::StatusCode::UNAUTHORIZED,
-                "Authorization: Bearer <token> is required",
+                [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+                axum::Json(serde_json::json!({
+                    "error": "Authorization: Bearer <token> is required"
+                })),
             )
                 .into_response()
         }
@@ -240,9 +249,13 @@ mod tests {
     #[test]
     fn the_bearer_check_accepts_only_the_exact_token() {
         assert!(token_matches("Bearer s3cret", "s3cret"));
+        assert!(token_matches("bearer s3cret", "s3cret"));
+        assert!(token_matches("BEARER s3cret", "s3cret"));
+        assert!(token_matches("BeArEr s3cret", "s3cret"));
         assert!(!token_matches("Bearer s3cre", "s3cret"));
         assert!(!token_matches("Bearer s3cret ", "s3cret"));
-        assert!(!token_matches("bearer s3cret", "s3cret"));
+        assert!(!token_matches("Bearer  s3cret", "s3cret"));
+        assert!(!token_matches("Basic s3cret", "s3cret"));
         assert!(!token_matches("s3cret", "s3cret"));
         assert!(!token_matches("", "s3cret"));
         assert!(!token_matches(&"x".repeat(4096), "s3cret"));
@@ -348,6 +361,25 @@ mod tests {
         let before = state.searcher.metrics.snapshot();
         let response = initialize(&app).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].is_string(), "{json}");
         assert_eq!(
             state.searcher.metrics.snapshot().response_4xx,
             before.response_4xx + 1

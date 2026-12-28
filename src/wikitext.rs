@@ -65,6 +65,7 @@ pub fn lead(wikitext: &str, max_chars: usize) -> String {
     let text = strip_nested(&text, "{{", "}}");
     let text = strip_nested(&text, "{|", "|}");
     let mut kept = String::new();
+    let mut kept_chars = 0;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || is_markup_line(line) {
@@ -77,11 +78,14 @@ pub fn lead(wikitext: &str, max_chars: usize) -> String {
         if line.chars().filter(|c| c.is_alphabetic()).count() < 3 {
             continue;
         }
+        let line = line.trim();
         if !kept.is_empty() {
             kept.push(' ');
+            kept_chars += 1;
         }
-        kept.push_str(line.trim());
-        if kept.chars().count() >= max_chars {
+        kept.push_str(line);
+        kept_chars += line.chars().count();
+        if kept_chars >= max_chars {
             break;
         }
     }

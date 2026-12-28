@@ -45,7 +45,14 @@ pub fn children<'a>(root: ElementRef<'a>, css: &str) -> Vec<ElementRef<'a>> {
 
 /// Collapse whitespace and trim.
 pub fn clean(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Elements result pages wrap the matched query terms in, in the middle of a

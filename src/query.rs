@@ -721,7 +721,8 @@ pub(crate) fn contains_concept(text: &str, term: &str) -> bool {
     if !term.is_ascii() {
         return text.contains(term);
     }
-    let boundary = |c: char| !c.is_alphanumeric() && c != '_';
+    // Japanese attaches particles without a space, as in "AIとは".
+    let boundary = |c: char| (!c.is_alphanumeric() && c != '_') || is_cjk(c);
     text.match_indices(term).any(|(start, _)| {
         text[..start].chars().next_back().is_none_or(boundary)
             && text[start + term.len()..]
@@ -849,22 +850,275 @@ fn normalize_query(text: &str) -> String {
 /// alphanumeric remains. Inner punctuation (`tokio::runtime`, `site:...`,
 /// `node.js`) is kept on purpose: it carries the code / domain signals.
 fn clean_token(token: &str) -> Option<String> {
-    let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric());
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    let edge = |c: char| !c.is_alphanumeric();
+    let core = token.trim_start_matches(edge);
+    let mut start = token.len() - core.len();
+    let mut end = start + core.trim_end_matches(edge).len();
+    if start == end {
+        return None;
     }
+    // "C++", "C#" and ".NET" differ from "C" and "net" only in punctuation.
+    let name = &token[start..end];
+    if token[end..].starts_with("++") {
+        end += 2;
+    } else if token[end..].starts_with('#') && name.len() <= 2 {
+        end += 1;
+    }
+    if token[..start].ends_with('.') && name.eq_ignore_ascii_case("net") {
+        start -= 1;
+    }
+    Some(token[start..end].to_string())
 }
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
-        0x3040..=0x30ff | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xac00..=0xd7af
+        0x1100..=0x11ff
+            | 0x3005..=0x3007
+            | 0x3040..=0x30ff
+            | 0x3130..=0x318f
+            | 0x3400..=0x9fff
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0x20000..=0x323af
     )
 }
 
-fn is_stopword(lower: &str) -> bool {
+fn is_katakana(c: char) -> bool {
+    matches!(c as u32, 0x30a1..=0x30fa | 0x30fc)
+}
+
+/// Hiragana runs that only connect or end the words around them.
+pub(crate) const JA_PARTICLES: &[&str] = &[
+    "の",
+    "を",
+    "は",
+    "が",
+    "に",
+    "で",
+    "と",
+    "も",
+    "へ",
+    "や",
+    "な",
+    "から",
+    "まで",
+    "より",
+    "とは",
+    "では",
+    "には",
+    "でも",
+    "との",
+    "への",
+    "での",
+    "からの",
+    "として",
+    "という",
+    "について",
+    "における",
+    "に関する",
+    "による",
+    "によって",
+    "です",
+    "ですか",
+    "でしょうか",
+    "ます",
+    "ますか",
+    "ください",
+    "する",
+    "した",
+    "して",
+    "される",
+    "できる",
+    "ある",
+    "いる",
+    "こと",
+];
+
+/// Endings cut from a hiragana run that completes a word, longest first.
+pub(crate) const JA_ENDINGS: &[&str] = &[
+    "でしょうか",
+    "ください",
+    "について",
+    "における",
+    "ですか",
+    "ますか",
+    "とは",
+    "には",
+    "では",
+    "から",
+    "まで",
+    "より",
+    "です",
+    "ます",
+    "は",
+    "が",
+    "を",
+    "に",
+];
+
+/// Particles attached to the end of a Korean word, longest first.
+pub(crate) const KO_PARTICLES: &[&str] = &[
+    "에서는",
+    "으로는",
+    "에서",
+    "에게",
+    "으로",
+    "까지",
+    "부터",
+    "처럼",
+    "보다",
+    "이란",
+    "은",
+    "는",
+    "이",
+    "가",
+    "을",
+    "를",
+    "의",
+    "에",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+];
+
+/// Question and filler words that say nothing about the topic.
+pub(crate) const CJK_STOP_TERMS: &[&str] = &[
+    "何",
+    "誰",
+    "なぜ",
+    "どう",
+    "どこ",
+    "いつ",
+    "教えて",
+    "무엇",
+    "무엇인가",
+    "무엇인가요",
+    "인가",
+    "인가요",
+    "입니까",
+    "대해",
+    "어떻게",
+    "왜",
+    "및",
+    "또는",
+    "그리고",
+];
+
+/// Names and abbreviations whose final "s" is not a plural.
+const NOT_PLURAL: &[&str] = &[
+    "alias",
+    "analytics",
+    "atlas",
+    "aws",
+    "bias",
+    "canvas",
+    "css",
+    "dns",
+    "gas",
+    "https",
+    "ios",
+    "jenkins",
+    "kubernetes",
+    "lens",
+    "macos",
+    "mathematics",
+    "news",
+    "pandas",
+    "physics",
+    "postgres",
+    "rails",
+    "series",
+    "tls",
+    "windows",
+];
+
+/// Returns the singular of a regular lowercase English plural.
+pub(crate) fn singular(word: &str) -> Option<String> {
+    if word.len() < 4
+        || !word.bytes().all(|b| b.is_ascii_lowercase())
+        || NOT_PLURAL.contains(&word)
+        || ["ss", "us", "is", "js"]
+            .iter()
+            .any(|ending| word.ends_with(ending))
+    {
+        return None;
+    }
+    if let Some(stem) = word.strip_suffix("ies")
+        && stem.len() >= 3
+    {
+        return Some(format!("{stem}y"));
+    }
+    if !matches!(word, "caches" | "niches")
+        && ["sses", "xes", "ches", "shes", "liases", "tuses"]
+            .iter()
+            .any(|ending| word.ends_with(ending))
+    {
+        return word.strip_suffix("es").map(str::to_owned);
+    }
+    word.strip_suffix('s').map(str::to_owned)
+}
+
+/// Whether the query asks for a formula, which Japanese also calls 公式.
+pub(crate) fn asks_for_formula(lower: &str) -> bool {
+    const SUBJECTS: &[&str] = &[
+        "方程式",
+        "関数",
+        "面積",
+        "体積",
+        "積分",
+        "微分",
+        "定理",
+        "数列",
+        "行列式",
+        "正弦",
+        "余弦",
+        "円周",
+        "加速度",
+        "導出",
+        "証明",
+        "解の",
+    ];
+    lower.contains("公式") && SUBJECTS.iter().any(|subject| lower.contains(subject))
+}
+
+/// Whether the query uses 公式 in its sense of "official".
+pub(crate) fn mentions_official_ja(lower: &str) -> bool {
+    const SITES: &[&str] = &[
+        "サイト",
+        "ページ",
+        "ホームページ",
+        "ウェブ",
+        "hp",
+        "ストア",
+        "アカウント",
+        "ドキュメント",
+    ];
+    lower.match_indices("公式").any(|(start, word)| {
+        let rest = &lower[start + word.len()..];
+        let names_site = SITES.iter().any(|site| rest.starts_with(site));
+        match lower[..start].chars().next_back() {
+            Some('非') => false,
+            // "Xの公式" alone usually names a formula of X.
+            Some('の') => names_site,
+            _ => names_site || !asks_for_formula(lower),
+        }
+    })
+}
+
+/// Whether the query mentions プラン as a word, not inside "プランク".
+pub(crate) fn mentions_plan_ja(lower: &str) -> bool {
+    lower.match_indices("プラン").any(|(start, word)| {
+        !lower[start + word.len()..]
+            .chars()
+            .next()
+            .is_some_and(is_katakana)
+    })
+}
+
+pub(crate) fn is_stopword(lower: &str) -> bool {
     const EN: &[&str] = &[
         "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "for", "with", "at", "by",
         "from", "as", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that",
@@ -920,11 +1174,32 @@ fn file_extension(lower: &str) -> bool {
 
 /// Domain-like token: a bare host (`docs.rs`), a URL, or a `site:` target.
 fn is_domain_like(lower_token: &str) -> bool {
-    let bare = lower_token.strip_prefix("site:").unwrap_or(lower_token);
+    // A numeric or one-letter final label is a version or an abbreviation.
     static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)+$").expect("valid domain regex")
+        Regex::new(r"^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_-]+)*\.([a-z]{2,}|xn--[a-z0-9-]+)$")
+            .expect("valid domain regex")
     });
-    lower_token.contains("://") || lower_token.starts_with("www.") || DOMAIN_RE.is_match(bare)
+    const PRODUCTS: &[&str] = &["asp.net", "ado.net", "vb.net", "ml.net", "socket.io"];
+    if lower_token.contains("://")
+        || lower_token.starts_with("www.")
+        || lower_token.starts_with("site:")
+    {
+        return true;
+    }
+    let product = PRODUCTS.contains(&lower_token)
+        || lower_token
+            .rsplit_once('.')
+            .is_some_and(|(_, suffix)| matches!(suffix, "js" | "ts" | "json" | "html" | "css"));
+    !product && DOMAIN_RE.is_match(lower_token)
+}
+
+/// Dotted number such as `3.12` or `v1.2.3`.
+fn is_version(lower: &str) -> bool {
+    let number = lower.strip_prefix('v').unwrap_or(lower);
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && number
+            .split_once('.')
+            .is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Entity-like token: a capitalized word (proper noun), a number, a domain,
@@ -938,7 +1213,7 @@ fn is_entity_token(original: &str, lower: &str) -> bool {
     if !lower.is_empty() && lower.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
-    is_domain_like(lower) || is_code_token(original, lower)
+    is_domain_like(lower) || is_version(lower) || is_code_token(original, lower)
 }
 
 /// Importance of one term in 0.0..=1.0 plus whether it is entity-like.
@@ -967,8 +1242,6 @@ fn term_weight(original: &str, lower: &str) -> (f64, bool) {
     (weight.clamp(0.0, 1.0), entity)
 }
 
-/// Explicit Gregorian years (1900..=2100) and relative years resolved against
-/// the clock; recency words; otherwise no freshness requirement.
 /// Every standalone 4-digit run in 1900..=2100 ("2026", "2026年"), ignoring
 /// digit runs glued to other digits ("covid19", "12026").
 fn explicit_years(text: &str) -> Vec<u16> {
@@ -995,6 +1268,65 @@ fn explicit_years(text: &str) -> Vec<u16> {
     years
 }
 
+/// Whether "current" means "present-day" rather than a flow or a program state.
+fn current_means_now(tokens: &[String]) -> bool {
+    const FLOWS: &[&str] = &[
+        "ac",
+        "alternating",
+        "amp",
+        "amps",
+        "ampere",
+        "amperes",
+        "circuit",
+        "dc",
+        "density",
+        "directory",
+        "eddy",
+        "electric",
+        "electrical",
+        "electricity",
+        "element",
+        "formula",
+        "gulf",
+        "induced",
+        "ocean",
+        "resistance",
+        "resistor",
+        "rip",
+        "sensor",
+        "thread",
+        "transformer",
+        "voltage",
+        "wire",
+    ];
+    const TOPICS: &[&str] = &[
+        "affairs",
+        "ceo",
+        "events",
+        "news",
+        "president",
+        "price",
+        "prices",
+        "rate",
+        "rates",
+        "status",
+        "version",
+        "weather",
+    ];
+    if tokens.iter().any(|token| FLOWS.contains(&token.as_str())) {
+        return false;
+    }
+    tokens.iter().enumerate().any(|(index, token)| {
+        token == "current"
+            && (index == 0
+                || is_stopword(&tokens[index - 1])
+                || tokens
+                    .get(index + 1)
+                    .is_some_and(|next| TOPICS.contains(&next.as_str())))
+    })
+}
+
+/// Explicit or relative years, then recency words, else no requirement.
 fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
     let current_year = chrono::Datelike::year(&chrono::Utc::now()) as u16;
     let mut years = explicit_years(lower);
@@ -1022,7 +1354,6 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
         "tonight",
         "breaking",
         "now",
-        "current",
         "currently",
     ];
     const RECENT_PHRASES: &[&str] = &[
@@ -1047,6 +1378,7 @@ fn detect_freshness(lower: &str, lower_tokens: &[String]) -> Freshness {
     if lower_tokens
         .iter()
         .any(|token| RECENT_TOKENS.contains(&token.as_str()))
+        || current_means_now(lower_tokens)
         || RECENT_PHRASES.iter().any(|p| lower.contains(p))
     {
         return Freshness::Recent;
@@ -1316,6 +1648,20 @@ fn classify_intent(
     (best, best_score)
 }
 
+// Strictly PRC-simplified characters absent from Japanese JIS X 0208/0213
+// (retaining `么` from the baseline set for phrases like "为什么").
+const SIMPLIFIED_ZH_CHARS: &str = concat!(
+    "这们说为还过进对问现产经动么样让给吗",
+    "优库语编发页电视频图书习华东车马风龙飞长门间时实统软计设录览资讯户标选择测试错误导载备维络终处块节传输协议认证权钥码锁链",
+    "储盘驱显键译释调报监压缩归删创辑读查询检滤联务练预评损词义类识别仅层团头变办卖员场尔岁岛带应张强归怀态总恶战换摆晓暂术杀杂",
+    "杨栋栏树桥樱欢汉汤济浓涨渐满滥灭灿炼烂热烦烧爱牵牺狮狱猎环疗疯睁砸稳穷竞篮签简紧纠红纤约级纪纯纲纳纵纷纸纹纺纽线组绅细织",
+    "绍结绕绘绝继绩绪续绵综绿缀缘缚缝缴罗罚罢翘职聪肠胜脏脑脸腾舰艳艺苍苏药莲获营萧萨蓝虾蚁蚂虽裤见观规觉订讨训记讲许论访诉诗",
+    "诚话诞该详请诸课谁谈谅谋谓谜谢谨谱贝贞负贡财责贤败货质贪购贯贱贴贵贷贸费贺贼贾贿赋赌赏赐赔赖赚赛赞赢趋躲轨军轩轻较辅辆辈",
+    "辉辩农远违连迟逊递遗邓邮邻郑鉴针钉钙钟钢钦钩钮钱钻铁铃铅铆铜铝银销锋锡锦镁镇镜闪闭闲闷闸闹闻阀阁阅阵阶际陆陈险隐难雾顶项",
+    "顺须顽顾顿颁颂领颇颈颗题额颜颠飘饥饭饮饰饱饼饵饿馆驴驶驻驼驾骂骄验鱼鲁鲜鲤鲸鸟鸡鸣鸭鸿鹅鹰齐齿龄龟卫诊护债润审币汇惩师奖",
+    "毕业硕单乐专剧戏浇墙砖",
+);
+
 /// The language a query's script implies: Japanese kana/CJK, Korean hangul,
 /// or English for everything else. Used when neither the request nor the UI
 /// chose a language.
@@ -1323,31 +1669,10 @@ pub(crate) fn query_language(query: &str) -> &'static str {
     let has_kana = query
         .chars()
         .any(|c| matches!(c as u32, 0x3040..=0x30ff | 0xff61..=0xff9f));
-    let has_simplified_zh = !has_kana
-        && query.chars().any(|c| {
-            matches!(
-                c,
-                '这' | '们'
-                    | '说'
-                    | '为'
-                    | '没'
-                    | '还'
-                    | '过'
-                    | '进'
-                    | '对'
-                    | '问'
-                    | '现'
-                    | '产'
-                    | '经'
-                    | '动'
-                    | '么'
-                    | '样'
-                    | '让'
-                    | '给'
-                    | '吗'
-                    | '呢'
-            )
-        });
+    let has_simplified_zh = !has_kana && query.chars().any(|c| SIMPLIFIED_ZH_CHARS.contains(c));
+    // 没 is also Japanese ("沈没"), so it needs a Chinese phrase around it.
+    let has_simplified_zh = has_simplified_zh
+        || (!has_kana && ["没有", "没什", "没关"].iter().any(|p| query.contains(p)));
     if has_simplified_zh {
         "zh"
     } else if query.chars().any(|c| {
@@ -2110,8 +2435,18 @@ mod tests {
         assert_eq!(query_language("気象庁"), "ja");
         assert_eq!(query_language("什么是向量检索"), "zh");
         assert_eq!(query_language("为什么需要索引"), "zh");
+        assert_eq!(query_language("数据库 索引 优化"), "zh");
+        assert_eq!(query_language("编程语言 教程"), "zh");
         assert_eq!(query_language("これは何ですか"), "ja");
         assert_eq!(query_language("한국어 검색"), "ko");
+        for query in [
+            "東京大学 図書館",
+            "沈没船 引揚",
+            "確定申告 必要書類",
+            "気象庁 天気予報",
+        ] {
+            assert_eq!(query_language(query), "ja", "{query}");
+        }
     }
 
     #[test]
@@ -2143,5 +2478,118 @@ mod tests {
                 "query={q}"
             );
         }
+    }
+
+    #[test]
+    fn regression_shared_kanji_do_not_make_a_query_chinese() {
+        for query in ["沈没船 引揚", "没収 手続", "埋没 林 富山"] {
+            assert_eq!(query_language(query), "ja", "{query}");
+        }
+        for query in ["有没有向量数据库", "这是什么", "没关系 意思"] {
+            assert_eq!(query_language(query), "zh", "{query}");
+        }
+    }
+
+    #[test]
+    fn regression_versions_and_abbreviations_are_not_domains() {
+        for query in [
+            "python 3.12 features",
+            "tools e.g. ripgrep",
+            "v1.2.3 changelog",
+            "next.js routing",
+            "asp.net routing",
+            "meeting at 9 a.m. tokyo",
+        ] {
+            assert_ne!(
+                understand(query).intent,
+                SearchIntent::Navigational,
+                "{query}"
+            );
+        }
+        for query in [
+            "example.com",
+            "crates.io",
+            "https://a.test/x",
+            "site:docs.rs tokio",
+            "例え xn--r8jz45g.jp",
+        ] {
+            assert_eq!(
+                understand(query).intent,
+                SearchIntent::Navigational,
+                "{query}"
+            );
+        }
+        assert!(
+            understand("python 3.12")
+                .entities
+                .contains(&"3.12".to_string())
+        );
+    }
+
+    #[test]
+    fn regression_electric_current_is_not_news() {
+        for query in [
+            "electric current formula",
+            "alternating current",
+            "current density equation",
+            "linux print current directory",
+        ] {
+            let u = understand(query);
+            assert_eq!(u.freshness, Freshness::Any, "{query}");
+            assert_ne!(u.intent, SearchIntent::News, "{query}");
+        }
+        for query in [
+            "current events",
+            "who is the current president",
+            "tokyo current weather",
+        ] {
+            assert_eq!(understand(query).freshness, Freshness::Recent, "{query}");
+        }
+    }
+
+    #[test]
+    fn names_with_symbols_survive_token_cleaning() {
+        let texts = |query: &str| -> Vec<String> {
+            understand(query)
+                .terms
+                .into_iter()
+                .map(|t| t.text)
+                .collect()
+        };
+        assert_eq!(texts("(C++) C# .NET, end."), ["c++", "c#", ".net", "end"]);
+        assert_eq!(texts("rust! #tag"), ["rust", "tag"]);
+    }
+
+    #[test]
+    fn plurals_fold_without_touching_names() {
+        for (plural, one) in [
+            ("queries", "query"),
+            ("classes", "class"),
+            ("branches", "branch"),
+            ("caches", "cache"),
+            ("indexes", "index"),
+            ("databases", "database"),
+            ("traits", "trait"),
+        ] {
+            assert_eq!(singular(plural).as_deref(), Some(one));
+        }
+        for word in [
+            "kubernetes",
+            "redis",
+            "class",
+            "status",
+            "nextjs",
+            "css",
+            "rust",
+            "c++s",
+        ] {
+            assert_eq!(singular(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn concepts_are_found_next_to_japanese_particles() {
+        assert!(contains_concept("aiとは", "ai"));
+        assert!(!contains_concept("email", "ai"));
     }
 }

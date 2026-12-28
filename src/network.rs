@@ -14,7 +14,7 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use tracing::debug;
 
-use crate::cache::{Cache, CachedResponse};
+use crate::cache::{Cache, CachedResponse, Lookup};
 use crate::engine::{EngineRequest, EngineResponse, FailureKind, Method};
 use crate::settings::Settings;
 
@@ -86,6 +86,39 @@ pub fn classify_status(status: u16, body: &str) -> FailureKind {
     }
 }
 
+enum FetchMode<'a> {
+    Plain,
+    Validated(&'a str),
+    Media(usize),
+}
+
+type HostSlot = Arc<tokio::sync::Mutex<tokio::time::Instant>>;
+type HostSlots = std::collections::HashMap<String, HostSlot>;
+
+/// Hosts whose spacing is remembered; result URLs make the host set open-ended.
+const MAX_HOST_SLOTS: usize = 4096;
+
+/// Makes room for one more host without dropping a slot that is in use.
+fn evict_host_slots(slots: &mut HostSlots, now: tokio::time::Instant) {
+    if slots.len() < MAX_HOST_SLOTS {
+        return;
+    }
+    slots.retain(|_, slot| {
+        Arc::strong_count(slot) > 1 || !slot.try_lock().is_ok_and(|next| *next <= now)
+    });
+    while slots.len() >= MAX_HOST_SLOTS {
+        let oldest = slots
+            .iter()
+            .filter(|(_, slot)| Arc::strong_count(slot) == 1)
+            .filter_map(|(host, slot)| slot.try_lock().ok().map(|next| (*next, host)))
+            .min_by_key(|(next, _)| *next)
+            .map(|(_, host)| host.clone());
+        // Only in-flight requests can push the map past the cap.
+        let Some(host) = oldest else { break };
+        slots.remove(&host);
+    }
+}
+
 /// The HTTP client used by every engine.
 pub struct Network {
     client: reqwest::Client,
@@ -109,7 +142,7 @@ pub struct Network {
     /// Per-domain exceptions to `host_spacing` (domain, pause).
     host_spacing_overrides: Vec<(String, Duration)>,
     /// Earliest start of the next request per host.
-    host_slots: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    host_slots: std::sync::Mutex<HostSlots>,
     /// Concurrent media reads (`fetch_image`).
     media_slots: Arc<tokio::sync::Semaphore>,
     /// Snapshot of reqwest's environment rules, including NO_PROXY.
@@ -548,18 +581,33 @@ impl Network {
             return Ok(());
         }
         let now = tokio::time::Instant::now();
+        let deadline = now + budget;
         let slot = {
-            let Ok(mut slots) = self.host_slots.lock() else {
-                return Ok(());
-            };
-            let next = slots.get(&host).copied().unwrap_or(now).max(now);
-            if next.saturating_duration_since(now) >= budget {
-                return Err(NetworkError::Timeout);
+            let mut slots = self.host_slots.lock().unwrap_or_else(|p| p.into_inner());
+            if !slots.contains_key(&host) {
+                evict_host_slots(&mut slots, now);
             }
-            slots.insert(host, next + spacing);
-            next
+            Arc::clone(
+                slots
+                    .entry(host)
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(now))),
+            )
         };
-        tokio::time::sleep_until(slot).await;
+        // Cancellation drops the queue position without reserving a future start.
+        let mut next = tokio::time::timeout_at(deadline, slot.lock())
+            .await
+            .map_err(|_| NetworkError::Timeout)?;
+        if *next >= deadline {
+            return Err(NetworkError::Timeout);
+        }
+        if *next > tokio::time::Instant::now() {
+            tokio::time::sleep_until(*next).await;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(NetworkError::Timeout);
+        }
+        *next = now + spacing;
         Ok(())
     }
 
@@ -685,8 +733,8 @@ impl Network {
             deadline,
             cache,
             proxy,
-            ENGINE_MAX_BODY_BYTES,
-            false,
+            FetchMode::Plain,
+            |response, _| (response, true),
         )
         .await
     }
@@ -706,8 +754,32 @@ impl Network {
             deadline,
             cache,
             proxy,
-            ENGINE_MAX_BODY_BYTES,
-            false,
+            FetchMode::Plain,
+            |response, _| (response, true),
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_validated<T>(
+        &self,
+        request: EngineRequest,
+        timeout: Duration,
+        limit: std::time::Instant,
+        cache: Option<&Cache>,
+        engine: &crate::engine::EngineHandle,
+        validate: impl FnOnce(&EngineResponse) -> Result<T, FailureKind>,
+    ) -> Result<(Result<T, FailureKind>, bool), NetworkError> {
+        self.fetch_inner(
+            request,
+            FetchDeadline::new(timeout, Some(limit.into())),
+            cache,
+            engine.proxy(),
+            FetchMode::Validated(engine.name()),
+            |response, cached| {
+                let result = validate(&response);
+                let accepted = result.is_ok();
+                ((result, cached), accepted)
+            },
         )
         .await
     }
@@ -720,23 +792,34 @@ impl Network {
         max_bytes: usize,
     ) -> Result<EngineResponse, NetworkError> {
         let deadline = FetchDeadline::new(timeout, None);
-        self.fetch_inner(request, deadline, None, None, max_bytes, true)
-            .await
+        self.fetch_inner(
+            request,
+            deadline,
+            None,
+            None,
+            FetchMode::Media(max_bytes),
+            |response, _| (response, false),
+        )
+        .await
     }
 
-    async fn fetch_inner(
+    async fn fetch_inner<T>(
         &self,
         request: EngineRequest,
         mut deadline: FetchDeadline,
         cache: Option<&Cache>,
         proxy: Option<&str>,
-        max_bytes: usize,
-        media: bool,
-    ) -> Result<EngineResponse, NetworkError> {
+        mode: FetchMode<'_>,
+        finish: impl FnOnce(EngineResponse, bool) -> (T, bool),
+    ) -> Result<T, NetworkError> {
+        let max_bytes = match mode {
+            FetchMode::Media(limit) => limit,
+            _ => ENGINE_MAX_BODY_BYTES,
+        };
         let url = reqwest::Url::parse(&request.url)
             .map_err(|error| NetworkError::Build(error.to_string()))?;
         let host = url.host_str().unwrap_or_default();
-        let (client, media_slot) = if media {
+        let (client, media_slot) = if matches!(mode, FetchMode::Media(_)) {
             if self.media_proxy_blocked {
                 return Err(NetworkError::Build(
                     "media reads require direct connections; configured proxies cannot validate destinations".into(),
@@ -774,32 +857,46 @@ impl Network {
         let _media_slot = media_slot;
         let cache_key = cache
             .map(|_| request_cache_key(&request, proxy))
-            .transpose()?;
+            .transpose()?
+            .map(|key| match mode {
+                FetchMode::Validated(engine) => format!("validated:{engine}:{key}"),
+                _ => key,
+            });
         // The fast path needs no request lock. On a miss, only one caller for
         // this cache and full request identity contacts the origin at a time.
         // Cache time is credited back: a slow cache must not fail an engine.
         let mut cache_request = cache.zip(cache_key.as_deref());
         if let Some((cache, key)) = cache_request {
             match deadline.cache(cache.get(key)).await {
-                Some(Some(cached)) => return Ok(cached_response(cached)),
+                Some(Some(cached)) => return Ok(finish(cached_response(cached), true).0),
                 Some(None) => {}
                 // A stalled cache would only take more of the origin's time.
                 None => cache_request = None,
             }
         }
         let request_lock = cache_request.map(|(cache, key)| cache.request_lock(key));
-        let (_request_guard, mut stale) = if let (Some((cache, key)), Some(lock)) =
+        let (_request_guard, mut stale, stale_until) = if let (Some((cache, key)), Some(lock)) =
             (cache_request, &request_lock)
         {
             let waiting_since = tokio::time::Instant::now();
             let cache_wait_before = lock.cache_wait();
             let allowance = cache.request_cache_allowance();
-            let guard = tokio::time::timeout_at(
-                deadline.capped(deadline.at + allowance),
-                lock.mutex.lock(),
-            )
-            .await
-            .map_err(|_| NetworkError::Timeout)?;
+            let guard = match lock.mutex.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    if request.method == Method::Get
+                        && let Some(cached) = cache.while_refreshing(key)
+                    {
+                        return Ok(finish(cached_response(cached), true).0);
+                    }
+                    tokio::time::timeout_at(
+                        deadline.capped(deadline.at + allowance),
+                        lock.mutex.lock(),
+                    )
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?
+                }
+            };
             deadline.extend(
                 lock.cache_wait()
                     .saturating_sub(cache_wait_before)
@@ -809,21 +906,17 @@ impl Network {
             if tokio::time::Instant::now() >= deadline.at {
                 return Err(NetworkError::Timeout);
             }
-            // A previous caller may have populated the cache while we waited.
-            if let Some(Some(cached)) = deadline.cache(lock.track_cache_wait(cache.get(key))).await
-            {
-                debug!(%host, "cache hit");
-                return Ok(cached_response(cached));
-            }
-            // An expired entry is still stored: its validators let the
-            // origin answer 304 instead of resending the whole body.
-            let stale = deadline
-                .cache(lock.track_cache_wait(cache.get_with_stale(key)))
+            match deadline
+                .cache(lock.track_cache_wait(cache.lookup(key)))
                 .await
-                .flatten();
-            (Some(guard), stale)
+                .flatten()
+            {
+                Some(Lookup::Fresh(cached)) => return Ok(finish(cached_response(cached), true).0),
+                Some(Lookup::Stale(cached, until)) => (Some(guard), Some(cached), until),
+                None => (Some(guard), None, None),
+            }
         } else {
-            (None, None)
+            (None, None, None)
         };
         // Only GET requests are revalidated; POST results are refetched.
         let mut revalidation = if request.method == Method::Get {
@@ -854,7 +947,11 @@ impl Network {
             .await
             {
                 Ok(outcome) => outcome,
-                Err(_) => return Err(NetworkError::Timeout),
+                Err(_) => Err(NetworkError::Timeout),
+            };
+            let fallback = || {
+                request.method == Method::Get
+                    && stale_until.is_some_and(|until| std::time::Instant::now() < until)
             };
             match outcome {
                 Ok(response) => {
@@ -873,39 +970,31 @@ impl Network {
                                     .await;
                             }
                             debug!(%host, "304 not modified, reusing cached response");
-                            return Ok(cached_response(stale));
+                            return Ok(finish(cached_response(stale), false).0);
                         }
                     }
-                    if let (Some((cache, key)), Some(lock)) = (cache_request, &request_lock) {
-                        if response.status == 200 && !response.body.is_empty() {
-                            let entry = CachedResponse {
-                                status: response.status,
-                                final_url: response.final_url.clone(),
-                                headers: std::sync::Arc::new(response.headers.clone()),
-                                body: std::sync::Arc::clone(&response.body),
-                                etag: validator(&response.headers, "etag"),
-                                last_modified: validator(&response.headers, "last-modified"),
-                            };
-                            // The response is complete: a slow write only
-                            // loses the entry, never the answer.
-                            deadline
-                                .cache(lock.track_cache_wait(cache.set(key, entry)))
-                                .await;
-                        }
-                    }
-                    // A 429 usually clears within a second. Retrying once keeps
-                    // a good engine (Yahoo! JAPAN, Bing) alive instead of
-                    // suspending it for minutes.
-                    if response.status == 429 && attempt <= self.retries {
-                        // Retry-After を尊重する（RFC 9110）。無ければ従来どおり 700ms。
-                        // 上流の制限を回避するためではなく、指示された時間だけ待つ。
+                    // Only retry idempotent GET requests on 502..=504 to avoid double-billing POST APIs.
+                    let transient =
+                        request.method == Method::Get && matches!(response.status, 502..=504);
+                    if (response.status == 429 || transient) && attempt == 1 && self.retries > 0 {
+                        let default = if transient { 250 } else { 700 };
                         let backoff = parse_retry_after(&response.headers)
-                            .unwrap_or(Duration::from_millis(700));
-                        if tokio::time::Instant::now() + backoff < deadline.at {
-                            debug!(%host, ?backoff, "rate limited, retrying after Retry-After pause");
+                            .unwrap_or(Duration::from_millis(default));
+                        if backoff
+                            < deadline
+                                .at
+                                .saturating_duration_since(tokio::time::Instant::now())
+                        {
+                            drop(response);
                             tokio::time::sleep(backoff).await;
                             continue;
                         }
+                    }
+                    if transient
+                        && fallback()
+                        && let Some(stale) = stale.take()
+                    {
+                        return Ok(finish(cached_response(stale), true).0);
                     }
                     if response.status >= 400 {
                         return Err(NetworkError::Status {
@@ -917,21 +1006,49 @@ impl Network {
                             response: Box::new(response),
                         });
                     }
-                    return Ok(response);
-                }
-                Err(error) if attempt <= self.retries && is_retryable(&error) => {
-                    // never retry a timeout: the engine deadline already elapsed
-                    if matches!(error, NetworkError::Timeout) {
-                        return Err(error);
+                    let entry = (cache_request.is_some()
+                        && response.status == 200
+                        && !response.body.is_empty())
+                    .then(|| CachedResponse {
+                        status: response.status,
+                        final_url: response.final_url.clone(),
+                        headers: std::sync::Arc::new(response.headers.clone()),
+                        body: std::sync::Arc::clone(&response.body),
+                        etag: validator(&response.headers, "etag"),
+                        last_modified: validator(&response.headers, "last-modified"),
+                    });
+                    // Only publish after the parser accepts this exact response.
+                    let (result, accepted) = finish(response, false);
+                    if accepted
+                        && let (Some(entry), Some((cache, key)), Some(lock)) =
+                            (entry, cache_request, &request_lock)
+                    {
+                        deadline
+                            .cache(lock.track_cache_wait(cache.set(key, entry)))
+                            .await;
                     }
+                    return Ok(result);
+                }
+                Err(error) => {
                     let backoff = Duration::from_millis(250 * attempt as u64);
-                    if tokio::time::Instant::now() + backoff >= deadline.at {
-                        return Err(error);
+                    if matches!(error, NetworkError::Transport(_))
+                        && attempt <= self.retries
+                        && backoff
+                            < deadline
+                                .at
+                                .saturating_duration_since(tokio::time::Instant::now())
+                    {
+                        tokio::time::sleep(backoff).await;
+                        continue;
                     }
-                    debug!(%host, %error, "retrying request");
-                    tokio::time::sleep(backoff).await;
+                    if matches!(error, NetworkError::Timeout | NetworkError::Transport(_))
+                        && fallback()
+                        && let Some(stale) = stale.take()
+                    {
+                        return Ok(finish(cached_response(stale), true).0);
+                    }
+                    return Err(error);
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -1078,19 +1195,42 @@ fn validator(headers: &BTreeMap<String, String>, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `Retry-After`（RFC 9110 §10.2.3）を待機時間に変換する。
-///
-/// 秒数形式（`"120"`）に対応する。HTTP-date 形式は手軽に解釈できないため
-/// パース不能扱いとし、呼び出し側のフォールバック（700ms）に任せる。
-/// 異常に大きい値は 60 秒に頭打ちにする（サーバー設定ミスや悪意ある値で
-/// 起動を長時間止めない。deadline が尽きればそもそもリトライしない）。
-///
-/// これは「待つべき秒数」のヒントであり、上流への礼儀（制限を尊重し、
-/// 規制を回避しない）を守るためのもの。リトライ回数は増やさない。
+fn parse_http_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let value = value.trim();
+    if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
+        return Some(date.with_timezone(&chrono::Utc));
+    }
+    [
+        "%a, %d %b %Y %H:%M:%S GMT",
+        "%A, %d-%b-%y %H:%M:%S GMT",
+        "%a %b %e %H:%M:%S %Y",
+    ]
+    .into_iter()
+    .find_map(|format| {
+        chrono::NaiveDateTime::parse_from_str(value, format)
+            .ok()
+            .map(|date| date.and_utc())
+    })
+}
+
+pub(crate) fn retry_after_delay(
+    value: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    Some(
+        parse_http_date(value)?
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
 fn parse_retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
-    let value = headers.get("retry-after")?.trim();
-    let secs: u64 = value.parse().ok()?;
-    Some(Duration::from_secs(secs.min(60)))
+    retry_after_delay(headers.get("retry-after")?, chrono::Utc::now())
 }
 
 fn request_cache_key(request: &EngineRequest, proxy: Option<&str>) -> Result<String, NetworkError> {
@@ -1111,16 +1251,6 @@ fn request_cache_key(request: &EngineRequest, proxy: Option<&str>) -> Result<Str
     ))
     .map_err(|error| NetworkError::Build(error.to_string()))?;
     Ok(crate::engine::util::hex_encode(&Sha256::digest(identity)))
-}
-
-fn is_retryable(error: &NetworkError) -> bool {
-    match error {
-        NetworkError::Transport(_) => true,
-        // a timeout already consumed the whole engine budget
-        NetworkError::Timeout => false,
-        NetworkError::Status { status, .. } => *status == 429 || *status >= 500,
-        NetworkError::Build(_) | NetworkError::TooLarge(_) => false,
-    }
 }
 
 /// Hosts with a published API policy that ask clients to name themselves; they
@@ -1255,6 +1385,45 @@ mod tests {
             read_capped_body(&mut split_response(), 3).await,
             Err(CappedReadError::TooLarge)
         ));
+    }
+
+    #[tokio::test]
+    async fn host_slots_stay_bounded_and_keep_slots_in_use() {
+        let mut settings = Settings::defaults();
+        settings.outgoing.host_spacing_ms = 60_000;
+        let network = Network::from_settings(&settings).unwrap();
+        let budget = Duration::from_secs(1);
+        network
+            .wait_for_host_slot("http://held.example/", budget)
+            .await
+            .unwrap();
+        let held = Arc::clone(&network.host_slots.lock().unwrap()["held.example"]);
+        for index in 0..MAX_HOST_SLOTS + 100 {
+            network
+                .wait_for_host_slot(&format!("http://h{index}.example/"), budget)
+                .await
+                .unwrap();
+        }
+        let slots = network.host_slots.lock().unwrap();
+        assert_eq!(slots.len(), MAX_HOST_SLOTS);
+        assert!(Arc::ptr_eq(&held, &slots["held.example"]));
+        let newest = format!("h{}.example", MAX_HOST_SLOTS + 99);
+        assert!(slots.contains_key(&newest));
+    }
+
+    #[test]
+    fn expired_host_slots_are_pruned_together() {
+        let now = tokio::time::Instant::now();
+        let mut slots: HostSlots = (0..MAX_HOST_SLOTS)
+            .map(|index| {
+                let slot = Arc::new(tokio::sync::Mutex::new(now));
+                (index.to_string(), slot)
+            })
+            .collect();
+        let pending = Arc::new(tokio::sync::Mutex::new(now + Duration::from_secs(60)));
+        slots.insert("0".into(), pending);
+        evict_host_slots(&mut slots, now);
+        assert_eq!(slots.keys().collect::<Vec<_>>(), ["0"]);
     }
 
     fn network_for_test_engine(url: &str) -> Network {
@@ -2510,6 +2679,62 @@ mod tests {
     // Retry-After（429 の待機時間の指示。RFC 9110 §10.2.3）
     // -------------------------------------------------------------------------
 
+    #[tokio::test]
+    async fn stale_get_is_available_during_refresh_and_on_transient_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let network = network_for_test_engine(&url);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = axum::Router::new().fallback(move || {
+            let call = counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if call == 0 {
+                    (axum::http::StatusCode::OK, "fresh")
+                } else {
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, "down")
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cache = Cache::memory(Duration::ZERO, 1024 * 1024);
+        let fetch = || {
+            network.fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+        };
+        assert_eq!(fetch().await.unwrap().body.as_slice(), b"fresh");
+        let key = request_cache_key(&EngineRequest::get(&url), None).unwrap();
+        let lock = cache.request_lock(&key);
+        let guard = lock.mutex.lock().await;
+        assert_eq!(fetch().await.unwrap().body.as_slice(), b"fresh");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        drop(guard);
+        assert_eq!(fetch().await.unwrap().body.as_slice(), b"fresh");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiters_do_not_consume_host_slots() {
+        let network = network_with(|outgoing| outgoing.host_spacing_ms = 500);
+        let wait = || network.wait_for_host_slot("https://example.org", Duration::from_secs(5));
+        wait().await.unwrap();
+        let slot = network.host_slots.lock().unwrap()["example.org"].clone();
+        let before = *slot.lock().await;
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), wait())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(*slot.lock().await, before);
+    }
+
     #[test]
     fn retry_after_seconds_is_honoured() {
         let mut headers = BTreeMap::new();
@@ -2518,22 +2743,24 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_capped_at_a_minute() {
+    fn retry_after_never_shortens_a_long_delay() {
         let mut headers = BTreeMap::new();
-        // サーバー設定ミスや悪意ある値で起動を長時間止めない。
         headers.insert("retry-after".to_string(), "86400".to_string());
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(60)));
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_secs(86400))
+        );
     }
 
     #[test]
-    fn retry_after_http_date_falls_back() {
-        let mut headers = BTreeMap::new();
-        // HTTP-date 形式は解釈しない。呼び出し側の 700ms フォールバックに任せる。
-        headers.insert(
-            "retry-after".to_string(),
-            "Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
-        );
-        assert_eq!(parse_retry_after(&headers), None);
+    fn retry_after_http_date_uses_the_origin_clock_hint() {
+        let date = chrono::Utc::now() + chrono::Duration::seconds(15);
+        let headers = BTreeMap::from([(
+            "retry-after".into(),
+            date.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+        )]);
+        let delay = parse_retry_after(&headers).unwrap();
+        assert!((13..=15).contains(&delay.as_secs()));
     }
 
     #[test]
@@ -2544,9 +2771,14 @@ mod tests {
         assert_eq!(parse_retry_after(&headers), None);
     }
 
-    /// 429 + Retry-After: 0 なら即リトライして成功する（待機なしで 1 回だけやり直す）。
     #[tokio::test]
-    async fn rate_limited_request_retries_once() {
+    async fn retryable_statuses_retry_once() {
+        for status in [429, 502, 503, 504] {
+            retry_status(status).await;
+        }
+    }
+
+    async fn retry_status(status: u16) {
         use axum::response::IntoResponse;
         use axum::{Router, routing::get};
         use std::sync::Arc;
@@ -2560,7 +2792,7 @@ mod tests {
                 async move {
                     if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                         (
-                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            axum::http::StatusCode::from_u16(status).unwrap(),
                             [(axum::http::header::RETRY_AFTER, "0")],
                         )
                             .into_response()
@@ -2586,11 +2818,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            2,
-            "429 のあと 1 回だけリトライする"
-        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "retry count for {status}");
         server.abort();
     }
 

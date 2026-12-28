@@ -6,7 +6,7 @@ SearXNGのエンジン定義を移植しています。Google関連の一部エ�
 python3 tools/provider_inventory.py   # docs/providers.csv を更新
 ```
 
-現在の同梱設定は199エントリで、既定で有効なのは41件です。
+現在の同梱設定は205エントリで、既定で有効なのは45件です。
 
 ## 過去の移植時点の記録（現在の既定設定ではない）
 
@@ -19,7 +19,7 @@ python3 tools/provider_inventory.py   # docs/providers.csv を更新
 | 上流エントリのうち型を実装済み | **352 / 352（100%）** |
 | 上流にない追加エンジン | yahoo_japan（日本語検索）、yahoo_realtime（リアルタイム検索）、tabelog（食べログ）、jalan（じゃらん）、retty、google_cse（CSEウィジェット）、youtube（YouTube動画検索）、aliexpress（AliExpress商品検索） |
 | 本移植の設定エントリ | 199 |
-| 当時の既定で有効なエントリ | 約170（**歴史的な値**。現在の既定は199エントリ中41件） |
+| 当時の既定で有効なエントリ | 約170（**歴史的な値**。現在の既定は205エントリ中45件） |
 | テスト | ユニット 722 + 統合 14 |
 
 ## 移植を支える仕組み
