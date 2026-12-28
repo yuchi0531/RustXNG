@@ -2,17 +2,17 @@
 //! Rakuten Ichiba engine (no upstream searx equivalent).
 // engine-id: rakuten
 //!
-//! The mobile search page serves 45 item cards per page in `a.searchresultitem`
-//! (a stable, non-hashed class; the card element itself is the anchor). Paging
-//! is 1-based: `?p=1` is the same page as the bare URL. Each card carries its
-//! price in `data-track-price` as an integer, the item URL in its own `href`
-//! (the same shop item URL the frima cross-marketplace feed returns), the title
-//! in `h2`, and the merchant name in `.merchant`.
+//! The desktop search page serves 45 item cards per page in
+//! `div.searchresultitem`. Paging is 1-based: `?p=1` is the same page as the
+//! bare URL. Each card carries its price in `data-track-price` as an integer,
+//! the item URL in `h2 a[data-link="item"]` (the same shop item URL the frima
+//! cross-marketplace feed returns), the title in `h2`, the merchant name in
+//! `.merchant a._ellipsis`, and the image in `img`.
 //!
-//! The desktop search page takes ~5 seconds TTFB from this host, which exceeds
-//! the search timeout, while the same URL answers in ~0.5 seconds with an
-//! iPhone Safari User-Agent. The request therefore sets a mobile Safari UA
-//! explicitly; it also serves the mobile markup parsed here.
+//! The request does not override the User-Agent: the network layer's honest
+//! RustXNG UA gets HTTP 200. An iPhone Safari UA is rejected with HTTP 403 by
+//! the mobile page's Akamai front end. The desktop host can take ~5 seconds,
+//! which stays within the 8 second timeout.
 //!
 //! The same page also embeds an `application/ld+json` `ItemList` with the
 //! first 10 items (`offers.price` as integers, plus `aggregateRating`);
@@ -47,13 +47,8 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 
 const BASE_URL: &str = "https://search.rakuten.co.jp";
 
-/// One item card on the mobile search page: the anchor itself is the card.
-const RESULTS_SELECTOR: &str = "a.searchresultitem";
-
-/// iPhone Safari User-Agent. The desktop page is too slow to meet the search
-/// deadline; the mobile page answers quickly and exposes the structure parsed
-/// below.
-const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+/// One item card on the desktop search page.
+const RESULTS_SELECTOR: &str = "div.searchresultitem";
 
 /// 楽天市場 (Rakuten Ichiba).
 pub struct Rakuten {
@@ -92,8 +87,7 @@ impl Engine for Rakuten {
             encode(&query.query_text()),
             query_string(&pairs)
         ))
-        .header("Accept", "text/html,application/xhtml+xml")
-        .header("User-Agent", MOBILE_UA))
+        .header("Accept", "text/html,application/xhtml+xml"))
     }
 
     fn parse(
@@ -117,7 +111,9 @@ impl Engine for Rakuten {
         let html = parse_html(&body);
         let mut results = Vec::new();
         for element in select_elements(&html, RESULTS_SELECTOR)? {
-            let Some(href) = attr(element, "href") else {
+            let Some(href) = attr_of(element, "a[data-link='item']", "href")
+                .or_else(|| attr_of(element, "a[href*='item.rakuten.co.jp']", "href"))
+            else {
                 continue;
             };
             let url = normalise_url(&href);
@@ -133,7 +129,9 @@ impl Engine for Rakuten {
             else {
                 continue;
             };
-            let shop = text_of(element, ".merchant").unwrap_or_default();
+            let shop = text_of(element, ".merchant a._ellipsis")
+                .or_else(|| text_of(element, ".merchant"))
+                .unwrap_or_default();
             let mut content = vec![yen(price)];
             if !shop.is_empty() {
                 content.push(shop.clone());
@@ -159,24 +157,23 @@ mod tests {
     use super::*;
     use crate::results::dedup_key;
 
-    /// Trimmed from the live mobile page: two item cards (the anchor is the
-    /// card), one with a merchant and one without, plus a card with no price
-    /// (must be skipped).
+    /// Trimmed from the live desktop page: two `div.searchresultitem` cards,
+    /// one with a merchant and one without, plus a card with no price (must be
+    /// skipped).
     const FIXTURE: &str = r#"
     <html><body>
-    <a class="dui-item searchresultitem title-control-wrapper--3XZX9" data-track-price="1350" href="https://item.rakuten.co.jp/logicool/m220gr/">
-      <img src="https://thumbnail.image.rakuten.co.jp/@0_mall/logicool/cabinet/0796/m220gr.jpg" alt="">
-      <h2 class="title-wrapper--2ELwz">ロジクール M220 静音ワイヤレスマウス</h2>
-      <div class="merchant">ロジクール 公式ストア</div>
-    </a>
-    <a class="dui-item searchresultitem title-control-wrapper--3XZX9" data-track-price="2480" href="https://item.rakuten.co.jp/example/mouse-1/?rafcid=wsc_i_is_784c4adf">
-      <img src="https://thumbnail.image.rakuten.co.jp/@0_mall/example/cabinet/mouse-1.jpg" alt="">
-      <h2 class="title-wrapper--2ELwz">ワイヤレスマウス 静音 5ボタン</h2>
-    </a>
-    <a class="dui-item searchresultitem title-control-wrapper--3XZX9" href="https://item.rakuten.co.jp/example/noprice/">
-      <img src="https://thumbnail.image.rakuten.co.jp/@0_mall/example/cabinet/noprice.jpg" alt="">
-      <h2 class="title-wrapper--2ELwz">価格なし商品</h2>
-    </a>
+    <div class="dui-card searchresultitem title-control-wrapper--1rzvX" data-track-price="1350">
+      <div class="image-wrapper--3eWn3"><a href="https://item.rakuten.co.jp/logicool/m220gr/" class="image-link-wrapper--3XCNg"><img src="https://tshop.r10s.jp/logicool/cabinet/expl/mice/m220gr/m220gr_s_.jpg?fitin=275:275" alt=""></a></div>
+      <div class="title--2KRhr"><h2><a data-link="item" href="https://item.rakuten.co.jp/logicool/m220gr/">ロジクール M220 静音ワイヤレスマウス</a></h2></div>
+      <div class="content merchant _ellipsis"><i class="dui-icon"></i> <a class="_ellipsis" href="https://www.rakuten.co.jp/logicool/">ロジクール 公式ストア</a></div>
+    </div>
+    <div class="dui-card searchresultitem title-control-wrapper--1rzvX" data-track-price="2480">
+      <div class="image-wrapper--3eWn3"><a href="https://item.rakuten.co.jp/example/mouse-1/?rafcid=wsc_i_is_784c4adf" class="image-link-wrapper--3XCNg"><img src="https://tshop.r10s.jp/example/cabinet/mouse-1.jpg" alt=""></a></div>
+      <div class="title--2KRhr"><h2><a data-link="item" href="https://item.rakuten.co.jp/example/mouse-1/?rafcid=wsc_i_is_784c4adf">ワイヤレスマウス 静音 5ボタン</a></h2></div>
+    </div>
+    <div class="dui-card searchresultitem title-control-wrapper--1rzvX">
+      <div class="title--2KRhr"><h2><a data-link="item" href="https://item.rakuten.co.jp/example/noprice/">価格なし商品</a></h2></div>
+    </div>
     </body></html>"#;
 
     fn engine() -> Arc<Rakuten> {
@@ -215,12 +212,9 @@ mod tests {
                 .map(|value| value.to_str().unwrap()),
             Some("text/html,application/xhtml+xml")
         );
-        assert_eq!(
-            request
-                .headers
-                .get("user-agent")
-                .map(|value| value.to_str().unwrap()),
-            Some(MOBILE_UA)
+        assert!(
+            request.headers.get("user-agent").is_none(),
+            "the network layer's honest UA must be used"
         );
         let request = engine.build_request(&query("マウス"), 2).unwrap();
         assert_eq!(
@@ -254,7 +248,7 @@ mod tests {
                 assert_eq!(
                     result.thumbnail.as_deref(),
                     Some(
-                        "https://thumbnail.image.rakuten.co.jp/@0_mall/logicool/cabinet/0796/m220gr.jpg"
+                        "https://tshop.r10s.jp/logicool/cabinet/expl/mice/m220gr/m220gr_s_.jpg?fitin=275:275"
                     )
                 );
             }
@@ -297,12 +291,12 @@ mod tests {
     fn drops_non_http_and_empty_title_cards() {
         let fixture = r#"
         <html><body>
-        <a class="dui-item searchresultitem" data-track-price="100" href="/relative/path">
-          <h2>相対URL商品</h2>
-        </a>
-        <a class="dui-item searchresultitem" data-track-price="100" href="https://item.rakuten.co.jp/example/x/">
-          <h2></h2>
-        </a>
+        <div class="searchresultitem" data-track-price="100">
+          <h2><a data-link="item" href="/relative/path">相対URL商品</a></h2>
+        </div>
+        <div class="searchresultitem" data-track-price="100">
+          <h2><a data-link="item" href="https://item.rakuten.co.jp/example/x/"></a></h2>
+        </div>
         </body></html>"#;
         assert!(parse(fixture).is_empty());
     }

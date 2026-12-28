@@ -1,6 +1,9 @@
 //! Yahoo engine, ported from searx/engines/yahoo.py (web search).
 //!
-//! The sB cookie carries language and safesearch; YBV is not handled here.
+//! Upstream set an `sB` cookie for language and safesearch, but the live
+//! gateway loops redirects and returns HTTP 500 whenever that cookie is sent;
+//! language and safesearch now travel as query parameters instead. YBV is not
+//! handled here.
 // engine-id: yahoo
 
 use std::sync::Arc;
@@ -30,7 +33,7 @@ const REGIONS: &[&str] = &[
     "TR", "UK", "US", "VE", "VN", "ZA",
 ];
 
-/// Languages accepted by Yahoo in the sB cookie (zh is spelled zh_chs).
+/// Languages accepted by Yahoo's search parameters (zh is spelled zh_chs).
 const LANGS: &[&str] = &[
     "ar", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "he", "hr", "hu", "it", "ja",
     "ko", "lt", "lv", "nl", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "th", "tr",
@@ -116,19 +119,22 @@ impl Engine for Yahoo {
             pairs.push(("bct", "0".to_string()));
             pairs.push(("xargs", "0".to_string()));
         }
+        if language != "any" {
+            pairs.push(("vl", format!("lang_{language}")));
+        }
         let safe = match query.safesearch {
             0 => "p",
             1 => "i",
             _ => "r",
         };
-        let sb = format!("v=1&vm={safe}&fl=1&vl=lang_{language}&pn=10&rw=new&userset=1");
+        pairs.push(("vm", safe.to_string()));
         let region = locale_region(&query.locale).to_uppercase();
         let url = format!(
             "https://{}/search?{}",
             domain(&region),
             query_string(&pairs)
         );
-        Ok(EngineRequest::get(url).cookie("sB", &sb))
+        Ok(EngineRequest::get(url))
     }
 
     fn parse(
@@ -220,8 +226,9 @@ mod tests {
         assert!(request.url.contains("btf=w"));
         assert!(request.url.contains("b=15"));
         assert!(request.url.contains("pz=7"));
-        let sb = "v=1&vm=r&fl=1&vl=lang_ja&pn=10&rw=new&userset=1";
-        assert_eq!(request.cookies[0], ("sB".to_string(), sb.to_string()));
+        assert!(request.url.contains("vl=lang_ja"));
+        assert!(request.url.contains("vm=r"));
+        assert!(request.cookies.is_empty(), "the sB cookie breaks Yahoo");
         let mut german = query("rust");
         german.locale = "de-DE".to_string();
         let request = engine().build_request(&german, 1).unwrap();
