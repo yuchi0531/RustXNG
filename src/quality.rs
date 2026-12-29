@@ -6,12 +6,13 @@
 //! answer as an engine failure: the engine is suspended and the reason shows up
 //! in \`unresponsive_engines\`.
 //!
-//! The checks are deliberately conservative. A single weak signal never trips
-//! them: a response is suspicious only when several signals agree, or when it
-//! carries an explicit placeholder marker.
+//! The checks are deliberately conservative: placeholder markers and repeated
+//! titles keep their existing thresholds, and zero overlap with the query only
+//! rejects a response when the query carries a distinctive term (a CJK term
+//! of two or more characters, or a longer/numeric non-CJK token).
 
 use crate::engine::EngineItem;
-use crate::query::Query;
+use crate::query::{Query, is_cjk};
 
 /// Why a response looks fabricated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,14 +92,33 @@ pub fn inspect(query: &Query, items: &[EngineItem]) -> Option<Suspicion> {
     if repeated * 5 >= results.len() * 3 {
         return Some(Suspicion::Repeated);
     }
-    // "Nothing in common with the query" alone is too weak: an engine may
-    // legitimately return pages that do not repeat the query words (species
-    // names, infoboxes, ...). Require repeated titles as a second signal, so a
-    // normal engine is never dropped.
-    if results.len() >= 5 && unrelated >= 0.9 && repeated * 5 >= results.len() {
+    // "Nothing in common with the query" alone can still be legitimate for
+    // pages that do not repeat the query words (species names, infoboxes,
+    // translated titles, ...), so keep repeated titles as one way to trip it.
+    // When the query carries a distinctive term (an identifier such as
+    // "BCM6813" or a content word like "offload"), zero overlap with unique
+    // titles is itself junk: anti-bot pages then cannot pass the check.
+    if results.len() >= 5
+        && unrelated >= 0.9
+        && (repeated * 5 >= results.len() || has_distinctive_term(query))
+    {
         return Some(Suspicion::Unrelated);
     }
     None
+}
+
+/// Whether the query carries at least one distinctive term: a CJK term of two
+/// or more characters, or a non-CJK alphanumeric token that is at least five
+/// characters long or contains a digit.
+fn has_distinctive_term(query: &Query) -> bool {
+    query_terms(&query.query_text()).iter().any(|term| {
+        let chars: Vec<char> = term.chars().collect();
+        if chars.iter().any(|&character| is_cjk(character)) {
+            return chars.len() >= 2;
+        }
+        chars.iter().any(|character| character.is_alphanumeric())
+            && (chars.len() >= 5 || chars.iter().any(|character| character.is_ascii_digit()))
+    })
 }
 
 fn requested_placeholder(query: &str, marker: &str) -> bool {
@@ -244,6 +264,65 @@ mod tests {
             inspect(&query("tokio runtime"), &items),
             Some(Suspicion::Unrelated)
         );
+    }
+
+    #[test]
+    fn distinctive_query_with_unrelated_unique_results_is_rejected() {
+        let items: Vec<EngineItem> = (0..10)
+            .map(|index| {
+                item(
+                    &format!("寿司打 無料ゲーム {index}"),
+                    "回転寿司をテーマにしたブラウザゲーム",
+                    &format!("https://sushida.example/play/{index}"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            inspect(&query("BCM6813"), &items),
+            Some(Suspicion::Unrelated)
+        );
+    }
+
+    #[test]
+    fn distinctive_query_with_matching_results_passes() {
+        let items: Vec<EngineItem> = (0..10)
+            .map(|index| {
+                item(
+                    &format!("BCM6813 offload guide {index}"),
+                    "BCM6813 offload configuration reference",
+                    &format!("https://example.com/bcm6813/{index}"),
+                )
+            })
+            .collect();
+        assert_eq!(inspect(&query("BCM6813 offload"), &items), None);
+    }
+
+    #[test]
+    fn non_distinctive_query_with_zero_overlap_is_not_rejected() {
+        let items: Vec<EngineItem> = (0..10)
+            .map(|index| {
+                item(
+                    &format!("Tokio runtime guide {index}"),
+                    "Asynchronous runtime documentation",
+                    &format!("https://tokio.rs/{index}"),
+                )
+            })
+            .collect();
+        assert_eq!(inspect(&query("rust"), &items), None);
+    }
+
+    #[test]
+    fn short_responses_with_a_distinctive_query_are_never_rejected() {
+        let items: Vec<EngineItem> = (0..4)
+            .map(|index| {
+                item(
+                    &format!("寿司打 無料ゲーム {index}"),
+                    "回転寿司をテーマにしたブラウザゲーム",
+                    &format!("https://sushida.example/play/{index}"),
+                )
+            })
+            .collect();
+        assert_eq!(inspect(&query("BCM6813"), &items), None);
     }
 
     #[test]
