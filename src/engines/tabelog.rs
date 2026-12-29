@@ -2,11 +2,25 @@
 //! 食べログ (Tabelog) restaurant search engine (no upstream searx equivalent).
 // engine-id: tabelog
 //!
+//! The legacy keyword URL (`/rstLst/?vs=1&sa=&sk=<query>`) ignores `sk` and
+//! returns a fixed default listing. The site's header form instead posts to
+//! `/rst/rstsearch/?LstKind=1&voluntary_search=1&lid=top_navi1&sa=&sk=<query>`,
+//! which 302-redirects to a genre-classified `/rstLst/` listing. That redirect
+//! drops `page` and the genre-filtered path cannot be rebuilt without the
+//! server-side classification, so it cannot drive paging from a stateless
+//! request builder.
+//!
+//! The listing endpoint itself honours the free-word parameter `sw` next to
+//! `sk`: `/rstLst/?sk=<query>&sw=<query>&page=N` returns restaurants matching
+//! the query, 20 cards per page, with 1-based paging through `page=N` (the
+//! same shape as the site's own next-page links). A query with no matches
+//! renders `div.rstlist-notfound` with no cards; that page yields zero results
+//! instead of the default listing.
+//!
 //! The search result page is server-rendered HTML with 20 restaurant cards per
-//! page in `div.list-rst`. Paging is 1-based through `?page=N`; the keyword is
-//! passed as `sk=`. Each card links to the restaurant page, carries a rating,
-//! review count, save count, area/genre and lunch/dinner budget ranges, and
-//! lazy-loads its thumbnail through `data-original` / `data-lazy`.
+//! page in `div.list-rst`. Each card links to the restaurant page, carries a
+//! rating, review count, save count, area/genre and lunch/dinner budget ranges,
+//! and lazy-loads its thumbnail through `data-original` / `data-lazy`.
 //!
 //! Automated access and the terms of use have not been reviewed for this
 //! adapter. The shipped settings entry is disabled (see docs/PROVIDERS.md).
@@ -33,6 +47,7 @@ const DEFAULTS: EngineDefaults = EngineDefaults {
 
 const BASE_URL: &str = "https://tabelog.com";
 const RESULTS_SELECTOR: &str = "div.list-rst";
+const NOT_FOUND_SELECTOR: &str = "div.rstlist-notfound";
 
 /// 食べログ (Tabelog), a Japanese restaurant search site.
 pub struct Tabelog {
@@ -77,10 +92,10 @@ impl Engine for Tabelog {
 
     fn build_request(&self, query: &Query, pageno: u32) -> Result<EngineRequest, EngineError> {
         let page = pageno.max(1);
+        let text = query.query_text();
         let pairs: Vec<(&str, String)> = vec![
-            ("vs", "1".to_string()),
-            ("sa", String::new()),
-            ("sk", query.query_text()),
+            ("sk", text.clone()),
+            ("sw", text),
             ("page", page.to_string()),
         ];
         Ok(
@@ -109,6 +124,9 @@ impl Engine for Tabelog {
         }
         let body = response.text();
         let html = parse_html(&body);
+        if !select_elements(&html, NOT_FOUND_SELECTOR)?.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut results = Vec::new();
         for element in select_elements(&html, RESULTS_SELECTOR)? {
             let title = text_of(element, "h3.list-rst__rst-name a.list-rst__rst-name-target")
@@ -228,7 +246,7 @@ mod tests {
         let request = engine.build_request(&query("ラーメン 新宿"), 1).unwrap();
         assert_eq!(
             request.url,
-            "https://tabelog.com/rstLst/?vs=1&sa=&sk=%E3%83%A9%E3%83%BC%E3%83%A1%E3%83%B3%20%E6%96%B0%E5%AE%BF&page=1"
+            "https://tabelog.com/rstLst/?sk=%E3%83%A9%E3%83%BC%E3%83%A1%E3%83%B3%20%E6%96%B0%E5%AE%BF&sw=%E3%83%A9%E3%83%BC%E3%83%A1%E3%83%B3%20%E6%96%B0%E5%AE%BF&page=1"
         );
         assert_eq!(
             request
@@ -311,6 +329,20 @@ mod tests {
             }
             _ => panic!("expected a result"),
         }
+    }
+
+    #[test]
+    fn no_results_page_returns_no_items() {
+        let fixture = r#"
+        <html><body>
+        <div class="rstlist-notfound">
+          <p class="rstlist-notfound__subject">ご指定の条件に該当するお店は見つかりませんでした。</p>
+        </div>
+        <div class="list-rst">
+          <h3 class="list-rst__rst-name"><a class="list-rst__rst-name-target" href="https://tabelog.com/tokyo/A1301/A130101/1/">おすすめ</a></h3>
+        </div>
+        </body></html>"#;
+        assert!(parse(fixture).is_empty());
     }
 
     #[test]
